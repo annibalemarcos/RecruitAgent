@@ -85,6 +85,7 @@ const SETTING_SPECS: Record<string, SettingSpec> = {
   maxExternalCallsPerCompany: { kind: 'int', min: 0, max: 100 },
   externalApiTimeoutMs: { kind: 'int', min: 1000, max: 60000 },
   emailBlacklist: { kind: 'stringArray', maxItems: 200, maxLength: 100 },
+  blockedSourceDomains: { kind: 'stringArray', maxItems: 500, maxLength: 255 },
   emailAliasWhitelist: { kind: 'stringArray', maxItems: 500, maxLength: 100 },
 };
 export const CONFIG_SETTING_FIELDS = Object.keys(SETTING_SPECS) as (keyof JobSettings)[];

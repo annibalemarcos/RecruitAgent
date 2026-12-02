@@ -92,8 +92,10 @@ export function sanitizeCandidateProfile(parsed: unknown): CandidateProfile {
   if (parsed.defaultViewLanguage === 'pt' || parsed.defaultViewLanguage === 'en') profile.defaultViewLanguage = parsed.defaultViewLanguage;
   if (typeof parsed.cvPtFilename === 'string') profile.cvPtFilename = parsed.cvPtFilename;
   if (typeof parsed.cvPtRawText === 'string') profile.cvPtRawText = parsed.cvPtRawText;
+  if (typeof parsed.cvPtPdfId === 'string' && /^[0-9a-f-]{36}$/i.test(parsed.cvPtPdfId)) profile.cvPtPdfId = parsed.cvPtPdfId;
   if (typeof parsed.cvEnFilename === 'string') profile.cvEnFilename = parsed.cvEnFilename;
   if (typeof parsed.cvEnRawText === 'string') profile.cvEnRawText = parsed.cvEnRawText;
+  if (typeof parsed.cvEnPdfId === 'string' && /^[0-9a-f-]{36}$/i.test(parsed.cvEnPdfId)) profile.cvEnPdfId = parsed.cvEnPdfId;
   return profile;
 }
 

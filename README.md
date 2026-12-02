@@ -2,7 +2,20 @@
 
 Aplicativo local para organizar pesquisas de oportunidades e preparar candidaturas. Informe empresas ou sites, carregue um perfil profissional e deixe o app pesquisar páginas públicas, identificar vagas e localizar contatos publicados. Quando um provedor de IA está configurado, o RecruitAgent também pode analisar currículos e preparar materiais personalizados.
 
-> **O RecruitAgent não envia candidaturas automaticamente.** Você revisa os contatos e os textos e decide se e quando vai enviá-los.
+> **Você controla cada envio.** O app pode criar rascunhos no Gmail ou enviar pela API do Gmail depois que você revisar e confirmar os emails selecionados. Um envio confirmado não pode ser desfeito.
+
+## Prévia da interface
+
+As imagens abaixo são prévias ilustrativas da interface. Os nomes, endereços e números mostrados são fictícios; a quantidade de resultados e as opções visíveis variam conforme os dados e as configurações locais.
+
+<p align="center">
+  <img src="docs/screenshots/overview.svg" alt="Prévia ilustrativa da Visão Geral do RecruitAgent" width="48%" />
+  <img src="docs/screenshots/crm.svg" alt="Prévia ilustrativa do CRM e acompanhamento" width="48%" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/email-send.svg" alt="Prévia ilustrativa da revisão e envio de emails pelo Gmail" width="80%" />
+</p>
 
 ## Funcionalidades
 
@@ -12,8 +25,11 @@ Aplicativo local para organizar pesquisas de oportunidades e preparar candidatur
 - Integração opcional com serviços externos de busca e leitura de páginas.
 - Importação de currículo e preparação de emails, mensagens curtas e cartas em português e inglês com auxílio de IA.
 - Pesquisa que pode ser pausada e retomada.
-- Acompanhamento de contatos e vagas em áreas separadas.
-- Exportação de resultados e materiais.
+- Visão Geral com filtro por seção/perfil, busca e ações em lote.
+- CRM com acompanhamento por status, busca, filtros por perfil e domínio, seleção em massa e histórico de etapas.
+- Criação de rascunhos ou envio direto pelo Gmail, individualmente ou em lote, com currículo PDF anexado.
+- Importação em lote de contatos e exportação de resultados e materiais nas telas correspondentes.
+- Listas configuráveis de domínios permitidos e fontes a evitar.
 - Perfis reutilizáveis para evitar preencher as mesmas informações novamente.
 
 O app diferencia a existência de um endereço de email da confirmação de que ele é um canal de recrutamento. Uma resposta de IA ou um trecho de resultado de busca, isoladamente, não é considerado prova do email.
@@ -83,6 +99,18 @@ Abra `.env` em um editor e preencha somente as chaves dos provedores que pretend
 
 O Google Gemini também aceita `GOOGLE_API_KEY`; You.com aceita `YDC_API_KEY` como alternativa a `YOU_API_KEY`.
 
+### Conectar o Gmail para criar rascunhos ou enviar emails com currículo em PDF
+
+1. No Google Cloud, ative a **Gmail API** e crie um cliente OAuth do tipo **Aplicativo da Web**. Em **Origens JavaScript autorizadas**, use `http://localhost:3000`; em **URIs de redirecionamento autorizados**, adicione exatamente `http://localhost:3000/api/gmail/oauth/callback`.
+2. No app, abra **Configurações → Gmail OAuth** e importe o JSON baixado do Google Cloud ou informe manualmente `client_id` e `client_secret`. Mantenha a URI de retorno padrão, igual à cadastrada no Google Cloud. O segredo é salvo em arquivo privado e não entra nos JSONs gerais; ele só é incluído se você clicar em **Exportar credenciais JSON**.
+3. Na tela **Resultados**, **Visão Geral** ou **Gerador de emails**, clique em **Conectar Gmail** e autorize a conta Google.
+4. Carregue os currículos PDF em **Configurações** e escolha um padrão para cada idioma. Você pode selecionar outro currículo ao preparar os materiais. O app usa o padrão do idioma quando nenhum currículo específico é escolhido.
+5. Escolha **Criar rascunhos** para deixar mensagens revisáveis no Gmail. Para enviar pelo app, selecione os contatos, revise os emails no modal e confirme **Enviar**. O modal mostra o progresso e o resultado de cada mensagem.
+
+O fluxo OAuth pede o escopo `gmail.compose`, usado para criar rascunhos e enviar mensagens. As credenciais e o token de renovação ficam em arquivos privados na pasta do usuário do sistema, fora do repositório. Para uso local, não é necessário ngrok. Se o app OAuth estiver no modo **Teste** com público externo, as autorizações podem expirar após sete dias; nesse caso, conecte o Gmail novamente.
+
+O envio direto transmite o assunto, o texto e o currículo selecionado aos destinatários marcados, por meio da conta Gmail conectada. Revise destinatários e conteúdo antes de confirmar. A API do Gmail aplica cotas e regras próprias à conta.
+
 As chaves não são fornecidas com o projeto. Consulte os sites dos provedores para criar uma conta e verificar preços, cotas e condições de uso.
 
 ### Estratégia de fallback
@@ -123,11 +151,13 @@ A pesquisa pode ser pausada e retomada. O progresso é salvo localmente para que
 
 Nos painéis de contatos e vagas, confira a classificação, a fonte e a evidência. Endereços publicados podem pertencer ao recrutamento, ao contato geral ou a outro departamento; a classificação não garante que o destinatário aceite candidaturas.
 
-Os materiais gerados ficam editáveis. Você pode revisar, copiar, baixar ou abrir um rascunho de email no Gmail quando essa opção estiver disponível. **O envio continua sob seu controle.**
+Os materiais gerados ficam editáveis. Revise, copie ou baixe os textos; no Gmail, escolha criar um rascunho ou preparar um envio direto. Para envio em lote, selecione os contatos, confira cada mensagem e confirme no modal de envio.
 
 ### 5. Acompanhe e exporte
 
-Use o CRM para marcar contatos como pendentes, enviados/contactados ou descartados e acompanhar respostas e entrevistas. A tela de exportação oferece resultados e materiais em formatos como CSV, TXT e ZIP, conforme o painel.
+Use **Acompanhamento & CRM** para marcar contatos como pendentes, contactados, entrevistas, ofertas, rejeitados ou descartados, e registrar observações e próximos passos. Filtre por perfil/seção para analisar um lote de cada vez, ou consulte todas as candidaturas.
+
+As opções de exportação ficam junto aos dados que exportam: o CRM oferece CSV, e **Contatos & Materiais** permite exportar materiais selecionados ou filtrados em TXT/ZIP. A etapa separada **Exportação** foi removida do menu.
 
 ## Dados locais e arquivos ignorados pelo Git
 

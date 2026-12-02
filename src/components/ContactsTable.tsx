@@ -41,7 +41,6 @@ interface ContactsTableProps {
   onGenerateAllPending?: () => void;
   isGeneratingAllPending?: boolean;
   onNavigateToTracking?: () => void;
-  onNavigateToExport?: () => void;
   hideFilters?: boolean;
   visibleContactIds?: ReadonlySet<string>;
 }
@@ -53,7 +52,6 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
   onGenerateAllPending,
   isGeneratingAllPending,
   onNavigateToTracking,
-  onNavigateToExport,
   hideFilters = false,
   visibleContactIds,
 }) => {
@@ -276,7 +274,6 @@ export const ContactsTable: React.FC<ContactsTableProps> = ({
         session={session}
         onOpenMaterialModal={onOpenMaterialModal}
         onNavigateToTracking={onNavigateToTracking}
-        onNavigateToExport={onNavigateToExport}
       />
 
       {/* Pending Materials Bulk Action Banner */}

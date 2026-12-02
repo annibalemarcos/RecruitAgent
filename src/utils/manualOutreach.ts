@@ -5,6 +5,9 @@ export interface ManualOutreachEntry {
   createdAt: string;
   status?: 'pending' | 'contacted';
   contactedAt?: string;
+  emailSendStatusByLanguage?: Partial<Record<'en' | 'pt', 'sent' | 'failed'>>;
+  emailSentAtByLanguage?: Partial<Record<'en' | 'pt', string>>;
+  emailSendErrorByLanguage?: Partial<Record<'en' | 'pt', string>>;
 }
 
 const STORAGE_KEY = 'recruitagent_manual_outreach';

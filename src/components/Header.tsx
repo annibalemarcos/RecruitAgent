@@ -7,7 +7,6 @@ interface HeaderProps {
   session: SessionState | null;
   onLoadSampleData: () => void;
   onResetSession: () => void;
-  onOpenSettings: () => void;
   onSaveProfile: () => void;
   onOpenProfiles: () => void;
   onSelectSession: (session: SessionState) => void;
@@ -21,7 +20,6 @@ export const Header: React.FC<HeaderProps> = ({
   session,
   onLoadSampleData,
   onResetSession,
-  onOpenSettings,
   onSaveProfile,
   onOpenProfiles,
   onSelectSession, onRenameSession, onDeleteSession, onCreateSection, onUpdateSession,
@@ -124,14 +122,6 @@ export const Header: React.FC<HeaderProps> = ({
           >
             <FolderOpen className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Meus</span> Perfis
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-300 bg-slate-800/80 border border-slate-700 hover:bg-slate-700 hover:text-white transition"
-          >
-            Configurações
           </button>
 
           {session && (

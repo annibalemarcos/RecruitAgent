@@ -6,13 +6,14 @@ import { INTEGRATIONS, testIntegration, integrationStatus, integrationDefaults, 
 import express, { Request, Response } from 'express';
 import path from 'path';
 import fsp from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import JSZip from 'jszip';
 import { parseSavedProfile, SAVED_PROFILE_SLOTS } from './src/savedProfiles.js';
 import { createServer as createViteServer } from 'vite';
 import dotenv from 'dotenv';
 import { compatibleAiStatus, testCompatibleAi } from './server/compatibleAi.js';
 import { abstractEmailStatus, testAbstractEmailValidation } from './server/emailQuality.js';
+import { isBlockedEmailDomain } from './src/utils/blockedSourceDomains.js';
 
 // Ensure no global TLS verification bypass exists
 if (process.env.NODE_TLS_REJECT_UNAUTHORIZED !== undefined) {
@@ -66,19 +67,41 @@ import {
 import {
   getAllTrackedContacts,
   upsertTrackedContact,
+  bulkInsertManualTrackedContacts,
+  bulkUpdateTrackedContactStatus,
   updateTrackedContactStatus,
   removeTrackedContact,
+  removeTrackedContacts,
+  removeTrackedContactsMatching,
 } from './server/trackingDb.js';
 import {
   getAllTrackedVacancies,
   reconcileCompanyVacancies,
   reconcileVacancies,
 } from './server/vacancyManager.js';
-import { SessionState, CompanyItem, CandidateProfile, JobSettings, Vacancy } from './src/types/index.js';
+import { SessionState, CompanyItem, CandidateProfile, JobSettings, Vacancy, OutreachStatus, RecruitmentContact } from './src/types/index.js';
+import {
+  createGmailAuthorizationUrl,
+  createGmailDraft,
+  createOAuthState,
+  clearSavedGmailConfiguration,
+  finishGmailAuthorization,
+  gmailClientCredentialsJson,
+  gmailConfiguration,
+  getGmailRedirectUri,
+  gmailConnected,
+  gmailOAuthConfigured,
+  removeGmailTokens,
+  saveGmailConfiguration,
+  sendGmailMessage,
+} from './server/gmailOAuth.js';
 
 const app = express();
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 const isProd = process.env.NODE_ENV === 'production';
+const RESUME_PDF_DIRECTORY = path.resolve(process.cwd(), 'data', 'resumes');
+const GMAIL_RESUME_DIRECTORY = path.resolve(process.cwd(), 'data', 'gmail-resumes');
+const MAX_RESUME_PDF_BYTES = 18 * 1024 * 1024;
 
 // Body parsers with generous limits for file uploads
 app.use(express.json({ limit: '30mb' }));
@@ -235,6 +258,330 @@ app.use('/api', (_req, res, next) => {
   withDataOperation(() => next());
 });
 
+app.use('/api/gmail', (req: Request, res: Response, next) => {
+  const address = (req.socket.remoteAddress || '').toLowerCase();
+  const normalizedAddress = address.startsWith('::ffff:') ? address.slice(7) : address;
+  if (!['127.0.0.1', '::1'].includes(normalizedAddress)) return res.status(403).json({ error: 'A configuração e o acesso ao Gmail estão disponíveis somente localmente neste computador.' });
+  next();
+});
+
+app.get('/api/gmail/status', async (_req: Request, res: Response) => {
+  try {
+    return res.json({ configured: gmailOAuthConfigured(), connected: await gmailConnected(), redirectUri: getGmailRedirectUri() });
+  } catch (error) {
+    return res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível consultar a conexão do Gmail.' });
+  }
+});
+
+app.get('/api/gmail/config', (_req: Request, res: Response) => {
+  try { return res.json(gmailConfiguration()); }
+  catch (error) { return res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível carregar a configuração do Gmail.' }); }
+});
+
+app.get('/api/gmail/config/export', (_req: Request, res: Response) => {
+  try {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="recruitagent-gmail-oauth-client.json"');
+    return res.send(JSON.stringify(gmailClientCredentialsJson(), null, 2));
+  } catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : 'Não foi possível exportar as credenciais.' }); }
+});
+
+app.put('/api/gmail/config', async (req: Request, res: Response) => {
+  try {
+    const { clientId, clientSecret, redirectUri } = req.body || {};
+    if (clientId !== undefined && typeof clientId !== 'string') return res.status(400).json({ error: 'Client ID inválido.' });
+    if (clientSecret !== undefined && typeof clientSecret !== 'string') return res.status(400).json({ error: 'Client Secret inválido.' });
+    if (redirectUri !== undefined && typeof redirectUri !== 'string') return res.status(400).json({ error: 'URI de retorno inválida.' });
+    return res.json(await saveGmailConfiguration({ clientId, clientSecret, redirectUri }));
+  } catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : 'Não foi possível salvar as credenciais do Gmail.' }); }
+});
+
+app.delete('/api/gmail/config', async (_req: Request, res: Response) => {
+  try { return res.json(await clearSavedGmailConfiguration()); }
+  catch (error) { return res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível remover as credenciais salvas do Gmail.' }); }
+});
+
+app.get('/api/gmail/connect', (req: Request, res: Response) => {
+  try {
+    const redirectOrigin = new URL(getGmailRedirectUri()).origin;
+    const requestOrigin = `${req.protocol}://${req.get('host')}`;
+    const redirectHost = new URL(redirectOrigin).hostname;
+    const requestHost = req.hostname;
+    const isLoopback = (host: string) => host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+    if (redirectOrigin !== requestOrigin && isLoopback(redirectHost) && isLoopback(requestHost)) {
+      return res.redirect(`${redirectOrigin}/api/gmail/connect`);
+    }
+    const state = createOAuthState();
+    const secure = req.secure ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `recruitagent_gmail_oauth_state=${state}; HttpOnly; SameSite=Lax; Path=/api/gmail/oauth; Max-Age=600${secure}`);
+    return res.redirect(createGmailAuthorizationUrl(state));
+  } catch (error) {
+    return res.status(400).send(error instanceof Error ? error.message : 'Não foi possível iniciar a conexão com o Gmail.');
+  }
+});
+
+app.get('/api/gmail/oauth/callback', async (req: Request, res: Response) => {
+  const stateCookie = req.headers.cookie?.split(';').map((part) => part.trim()).find((part) => part.startsWith('recruitagent_gmail_oauth_state='))?.split('=').slice(1).join('=') || '';
+  const state = typeof req.query.state === 'string' ? req.query.state : '';
+  const cookieBuffer = Buffer.from(stateCookie);
+  const stateBuffer = Buffer.from(state);
+  const validState = Boolean(state && stateCookie && cookieBuffer.length === stateBuffer.length && timingSafeEqual(cookieBuffer, stateBuffer));
+  res.setHeader('Set-Cookie', 'recruitagent_gmail_oauth_state=; HttpOnly; SameSite=Lax; Path=/api/gmail/oauth; Max-Age=0');
+  if (!validState) return res.status(400).send('A autorização expirou ou não corresponde a esta sessão. Feche esta aba e tente conectar novamente pelo RecruitAgent.');
+  if (typeof req.query.error === 'string') return res.status(400).send('A autorização do Gmail foi cancelada. Você pode fechar esta aba e tentar novamente.');
+  if (typeof req.query.code !== 'string') return res.status(400).send('O Google não retornou o código de autorização esperado.');
+  try {
+    await finishGmailAuthorization(req.query.code);
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    return res.send('<!doctype html><html lang="pt-br"><meta charset="utf-8"><title>Gmail conectado</title><body style="font:16px system-ui;background:#0f172a;color:#e2e8f0;padding:40px"><h1>Gmail conectado ao RecruitAgent</h1><p>A autorização foi concluída. Você pode fechar esta aba e voltar ao app.</p><script>try{if(window.opener)window.opener.postMessage({type:"recruitagent:gmail-oauth",connected:true},window.location.origin)}catch{}window.close()</script></body></html>');
+  } catch (error) {
+    return res.status(400).send(error instanceof Error ? error.message : 'Não foi possível concluir a autorização do Gmail.');
+  }
+});
+
+app.post('/api/gmail/disconnect', async (_req: Request, res: Response) => {
+  try {
+    await removeGmailTokens();
+    return res.json({ success: true });
+  } catch (error) {
+    return res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível desconectar o Gmail.' });
+  }
+});
+
+type GmailResumeSlot = 'en-1' | 'en-2' | 'pt-1' | 'pt-2';
+type GmailResumeConfig = { defaults?: { en?: GmailResumeSlot; pt?: GmailResumeSlot }; filenames?: Partial<Record<GmailResumeSlot, string>> };
+const gmailResumeSlots: GmailResumeSlot[] = ['en-1', 'en-2', 'pt-1', 'pt-2'];
+const isGmailResumeSlot = (value: unknown): value is GmailResumeSlot => typeof value === 'string' && gmailResumeSlots.includes(value as GmailResumeSlot);
+const gmailResumePath = (slot: GmailResumeSlot) => path.join(GMAIL_RESUME_DIRECTORY, `${slot}.pdf`);
+const gmailResumeConfigPath = path.join(GMAIL_RESUME_DIRECTORY, 'resumes.json');
+async function readGmailResumeConfig(): Promise<GmailResumeConfig> {
+  try { return JSON.parse(await fsp.readFile(gmailResumeConfigPath, 'utf8')) as GmailResumeConfig; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw error; }
+}
+async function writeGmailResumeConfig(config: GmailResumeConfig) {
+  await fsp.mkdir(GMAIL_RESUME_DIRECTORY, { recursive: true });
+  await fsp.writeFile(gmailResumeConfigPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+}
+async function getGmailResumeFile(slot: GmailResumeSlot) {
+  const legacyFile = path.join(GMAIL_RESUME_DIRECTORY, slot.startsWith('pt-') ? 'resume-pt.pdf' : 'resume-en.pdf');
+  const file = gmailResumePath(slot);
+  try {
+    const info = await fsp.lstat(file);
+    if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_RESUME_PDF_BYTES) return null;
+    return { path: file, size: info.size };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if (slot.endsWith('-1')) {
+      try {
+        const legacyInfo = await fsp.lstat(legacyFile);
+        if (!legacyInfo.isSymbolicLink() && legacyInfo.isFile() && legacyInfo.size <= MAX_RESUME_PDF_BYTES) return { path: legacyFile, size: legacyInfo.size };
+      } catch (legacyError) { if ((legacyError as NodeJS.ErrnoException).code !== 'ENOENT') throw legacyError; }
+    }
+    return null;
+  }
+}
+
+app.get('/api/gmail/resumes', async (_req: Request, res: Response) => {
+  try {
+    const config = await readGmailResumeConfig();
+    const resumes = await Promise.all(gmailResumeSlots.map(async (slot) => {
+      const file = await getGmailResumeFile(slot);
+      return { slot, language: slot.slice(0, 2), configured: Boolean(file), filename: config.filenames?.[slot] || `${slot}.pdf`, size: file?.size };
+    }));
+    const defaults = { ...config.defaults };
+    for (const language of ['en', 'pt'] as const) if (!defaults[language] && resumes.find((resume) => resume.slot === `${language}-1`)?.configured) defaults[language] = `${language}-1` as GmailResumeSlot;
+    if (defaults.en !== config.defaults?.en || defaults.pt !== config.defaults?.pt) { config.defaults = defaults; await writeGmailResumeConfig(config); }
+    return res.json({ resumes, defaults });
+  } catch (error) { return res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível carregar os currículos do Gmail.' }); }
+});
+
+app.put('/api/gmail/resumes/:slot', express.raw({ type: 'application/pdf', limit: MAX_RESUME_PDF_BYTES }), async (req: Request, res: Response) => {
+  try {
+    const slot = req.params.slot as GmailResumeSlot;
+    if (!gmailResumeSlots.includes(slot)) return res.status(400).json({ error: 'Currículo inválido.' });
+    const pdf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (pdf.length < 5 || pdf.subarray(0, 5).toString('ascii') !== '%PDF-') return res.status(400).json({ error: 'Selecione um arquivo PDF válido.' });
+    const root = path.resolve(process.cwd(), 'data');
+    const rootInfo = await fsp.lstat(root).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+    if (rootInfo?.isSymbolicLink()) return res.status(400).json({ error: 'A pasta de dados do app não é segura.' });
+    const dirInfo = await fsp.lstat(GMAIL_RESUME_DIRECTORY).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+    if (dirInfo?.isSymbolicLink() || (dirInfo && !dirInfo.isDirectory())) return res.status(400).json({ error: 'A pasta de currículos do Gmail não é segura.' });
+    await fsp.mkdir(GMAIL_RESUME_DIRECTORY, { recursive: true });
+    const targetPath = gmailResumePath(slot);
+    const targetInfo = await fsp.lstat(targetPath).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+    if (targetInfo?.isSymbolicLink() || (targetInfo && !targetInfo.isFile())) return res.status(400).json({ error: 'O arquivo existente não é seguro para substituir.' });
+    const config = await readGmailResumeConfig();
+    await fsp.writeFile(targetPath, pdf, { flag: 'w' });
+    const filename = typeof req.query.filename === 'string' ? path.basename(req.query.filename).replace(/[\r\n]/g, '').slice(0, 180) : '';
+    config.filenames = { ...config.filenames, [slot]: filename.toLowerCase().endsWith('.pdf') ? filename : `${filename || slot}.pdf` };
+    await writeGmailResumeConfig(config);
+    return res.json({ success: true, slot });
+  } catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : 'Não foi possível salvar o currículo.' }); }
+});
+
+app.put('/api/gmail/resume-defaults', async (req: Request, res: Response) => {
+  try {
+    const { language, slot } = req.body || {};
+    if ((language !== 'pt' && language !== 'en') || (slot !== null && (!isGmailResumeSlot(slot) || !slot.startsWith(`${language}-`)))) return res.status(400).json({ error: 'Seleção de currículo padrão inválida.' });
+    const safeLanguage: 'pt' | 'en' = language;
+    const config = await readGmailResumeConfig();
+    if (slot && !(await getGmailResumeFile(slot as GmailResumeSlot))) return res.status(400).json({ error: 'Anexe esse currículo antes de defini-lo como padrão.' });
+    config.defaults = { ...config.defaults, [safeLanguage]: slot || undefined };
+    await writeGmailResumeConfig(config);
+    return res.json({ success: true, defaults: config.defaults });
+  } catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : 'Não foi possível salvar os padrões.' }); }
+});
+
+app.delete('/api/gmail/resumes/:slot', async (req: Request, res: Response) => {
+  const slot = req.params.slot as GmailResumeSlot;
+  if (!gmailResumeSlots.includes(slot)) return res.status(400).json({ error: 'Currículo inválido.' });
+  try {
+    await fsp.rm(gmailResumePath(slot), { force: true });
+    if (slot.endsWith('-1')) await fsp.rm(path.join(GMAIL_RESUME_DIRECTORY, slot.startsWith('pt-') ? 'resume-pt.pdf' : 'resume-en.pdf'), { force: true });
+    const config = await readGmailResumeConfig();
+    if (config.defaults?.[slot.slice(0, 2) as 'en' | 'pt'] === slot) config.defaults[slot.slice(0, 2) as 'en' | 'pt'] = undefined;
+    if (config.filenames) delete config.filenames[slot];
+    await writeGmailResumeConfig(config);
+    return res.json({ success: true });
+  } catch (error) { return res.status(400).json({ error: error instanceof Error ? error.message : 'Não foi possível remover o currículo.' }); }
+});
+
+app.post('/api/gmail/drafts', async (req: Request, res: Response) => {
+  try {
+    const { to, subject, body, resumePdfId, filename } = req.body || {};
+    const rawLanguage: unknown = req.body?.language;
+    const rawResumeSlot: unknown = req.body?.resumeSlot;
+    if (typeof to !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to.trim())) return res.status(400).json({ error: 'Informe um e-mail de destinatário válido.' });
+    if (typeof subject !== 'string' || !subject.trim() || subject.length > 500) return res.status(400).json({ error: 'Informe um assunto com até 500 caracteres.' });
+    if (typeof body !== 'string' || !body.trim() || body.length > 100_000) return res.status(400).json({ error: 'Informe o corpo do e-mail com até 100 mil caracteres.' });
+    if (rawLanguage !== undefined && rawLanguage !== 'pt' && rawLanguage !== 'en') return res.status(400).json({ error: 'Idioma do currículo inválido.' });
+    const language: 'pt' | 'en' | undefined = rawLanguage === 'pt' || rawLanguage === 'en' ? rawLanguage : undefined;
+    if (rawResumeSlot !== undefined && !isGmailResumeSlot(rawResumeSlot)) return res.status(400).json({ error: 'Currículo selecionado inválido.' });
+    const root = path.resolve(process.cwd(), 'data');
+    const rootInfo = await fsp.lstat(root).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+    if (rootInfo?.isSymbolicLink()) return res.status(400).json({ error: 'A pasta de dados do app não é segura.' });
+    const directoryInfo = await fsp.lstat(RESUME_PDF_DIRECTORY).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+    if (directoryInfo?.isSymbolicLink() || (directoryInfo && !directoryInfo.isDirectory())) return res.status(400).json({ error: 'A pasta de currículos do app não é segura.' });
+    const config = await readGmailResumeConfig();
+    const requestedSlot: GmailResumeSlot | undefined = (rawResumeSlot as GmailResumeSlot | undefined) || (language ? config.defaults?.[language] : undefined);
+    if (requestedSlot && language && !requestedSlot.startsWith(`${language}-`)) return res.status(400).json({ error: 'O currículo escolhido não corresponde ao idioma deste e-mail.' });
+    let pdfPath = '';
+    let attachmentFilename = typeof filename === 'string' ? path.basename(filename).replace(/[\r\n]/g, '').slice(0, 180) : 'resume.pdf';
+    const savedResume = requestedSlot ? await getGmailResumeFile(requestedSlot as GmailResumeSlot) : null;
+    if (savedResume) { pdfPath = savedResume.path; attachmentFilename = config.filenames?.[requestedSlot as GmailResumeSlot] || `${requestedSlot}.pdf`; }
+    if (!pdfPath) {
+      if (requestedSlot) return res.status(400).json({ error: 'O currículo padrão ou selecionado não está mais disponível. Escolha outro PDF nas Configurações.' });
+      if (typeof resumePdfId !== 'string' || !/^[0-9a-f-]{36}$/i.test(resumePdfId)) return res.status(400).json({ error: `Não há currículo ${language === 'pt' ? 'PT-BR' : 'em inglês'} padrão salvo nem PDF neste perfil.` });
+      pdfPath = path.join(RESUME_PDF_DIRECTORY, `${resumePdfId}.pdf`);
+    }
+    const fileInfo = await fsp.lstat(pdfPath);
+    if (fileInfo.isSymbolicLink() || !fileInfo.isFile() || fileInfo.size > MAX_RESUME_PDF_BYTES) return res.status(400).json({ error: 'O PDF do currículo está inválido ou excede 18 MB.' });
+    const pdf = await fsp.readFile(pdfPath);
+    if (pdf.length < 5 || pdf.subarray(0, 5).toString('ascii') !== '%PDF-') return res.status(400).json({ error: 'O arquivo selecionado não é um PDF válido.' });
+    const draft = await createGmailDraft({ to: to.trim(), subject: subject.trim(), body, pdf, filename: attachmentFilename || 'resume.pdf' });
+    return res.json({ success: true, draftId: draft.id, messageId: draft.messageId, url: `https://mail.google.com/mail/u/0/#drafts/${encodeURIComponent(draft.id)}` });
+  } catch (error) {
+    return res.status(400).json({ error: error instanceof Error ? error.message : 'Não foi possível criar o rascunho no Gmail.' });
+  }
+});
+
+async function saveSessionEmailSendStatus(sessionId: unknown, contactId: unknown, status: 'sent' | 'failed', detail?: string) {
+  if (typeof sessionId !== 'string' || !/^[0-9a-f-]{36}$/i.test(sessionId) || typeof contactId !== 'string') return;
+  const session = await loadSessionCheckpoint(sessionId);
+  if (!session) return;
+  const timestamp = new Date().toISOString();
+  let updatedContact: RecruitmentContact | undefined;
+  let companyForContact: CompanyItem | undefined;
+  for (const company of session.companies) for (const contact of company.contacts) {
+    if (contact.id !== contactId) continue;
+    contact.emailSendStatus = status;
+    contact.emailSentAt = status === 'sent' ? timestamp : undefined;
+    contact.emailSendError = status === 'failed' ? detail?.slice(0, 500) : undefined;
+    if (status === 'sent' && (!contact.outreachStatus || contact.outreachStatus === 'pending')) {
+      contact.outreachStatus = 'contacted';
+      contact.contactedAt = timestamp;
+    }
+    updatedContact = contact;
+    companyForContact = company;
+  }
+  if (updatedContact && companyForContact) {
+    await saveSessionCheckpoint(session);
+    if (status === 'sent') {
+      try {
+        await upsertTrackedContact({
+          id: updatedContact.id,
+          sessionId: session.sessionId,
+          companyId: companyForContact.id,
+          companyName: companyForContact.name,
+          site: companyForContact.normalizedUrl,
+          email: updatedContact.email,
+          classification: updatedContact.classification,
+          associatedJobTitle: updatedContact.associatedJob?.title,
+          associatedJobUrl: updatedContact.associatedJob?.url,
+          status: updatedContact.outreachStatus || 'contacted',
+          contactedAt: updatedContact.contactedAt,
+          emailSentAt: updatedContact.emailSentAt,
+          emailSendStatus: updatedContact.emailSendStatus,
+          sourceUrl: updatedContact.sourceUrl,
+          evidenceSnippet: updatedContact.evidenceSnippet,
+          retrievalProvider: updatedContact.retrievalProvider,
+          extractionMethod: updatedContact.extractionMethod,
+          collectedAt: updatedContact.collectedAt,
+          materials: updatedContact.materials,
+          updatedAt: timestamp,
+        });
+      } catch (error) { console.warn('Could not mirror sent Gmail status to CRM tracking:', error); }
+    }
+  }
+}
+
+app.post('/api/gmail/send', async (req: Request, res: Response) => {
+  const { to, subject, body, resumePdfId, filename } = req.body || {};
+  const rawLanguage: unknown = req.body?.language;
+  const rawResumeSlot: unknown = req.body?.resumeSlot;
+  try {
+    if (typeof to !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to.trim())) return res.status(400).json({ error: 'Informe um e-mail de destinatário válido.' });
+    if (typeof subject !== 'string' || !subject.trim() || subject.length > 500) return res.status(400).json({ error: 'Informe um assunto com até 500 caracteres.' });
+    if (typeof body !== 'string' || !body.trim() || body.length > 100_000) return res.status(400).json({ error: 'Informe o corpo do e-mail com até 100 mil caracteres.' });
+    if (rawLanguage !== 'pt' && rawLanguage !== 'en') return res.status(400).json({ error: 'Informe o idioma do currículo.' });
+    const language: 'pt' | 'en' = rawLanguage;
+    if (rawResumeSlot !== undefined && !isGmailResumeSlot(rawResumeSlot)) return res.status(400).json({ error: 'Currículo selecionado inválido.' });
+    if (typeof req.body?.sessionId === 'string' && typeof req.body?.contactId === 'string') {
+      const existingSession = await loadSessionCheckpoint(req.body.sessionId);
+      const alreadySent = existingSession?.companies.some((company) => company.contacts.some((contact) => contact.id === req.body.contactId && contact.emailSendStatus === 'sent'));
+      if (alreadySent) return res.status(409).json({ error: 'Este contato já tem um email enviado registrado.' });
+    }
+    const root = path.resolve(process.cwd(), 'data');
+    const rootInfo = await fsp.lstat(root).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+    if (rootInfo?.isSymbolicLink()) return res.status(400).json({ error: 'A pasta de dados do app não é segura.' });
+    const config = await readGmailResumeConfig();
+    const requestedSlot: GmailResumeSlot | undefined = (rawResumeSlot as GmailResumeSlot | undefined) || config.defaults?.[language];
+    if (requestedSlot && !requestedSlot.startsWith(`${language}-`)) return res.status(400).json({ error: 'O currículo escolhido não corresponde ao idioma deste e-mail.' });
+    let pdfPath = '';
+    let attachmentFilename = typeof filename === 'string' ? path.basename(filename).replace(/[\r\n]/g, '').slice(0, 180) : 'resume.pdf';
+    const savedResume = requestedSlot ? await getGmailResumeFile(requestedSlot) : null;
+    if (savedResume && requestedSlot) { pdfPath = savedResume.path; attachmentFilename = config.filenames?.[requestedSlot] || `${requestedSlot}.pdf`; }
+    if (!pdfPath) {
+      if (requestedSlot) return res.status(400).json({ error: 'O currículo padrão ou selecionado não está mais disponível. Escolha outro PDF nas Configurações.' });
+      if (typeof resumePdfId !== 'string' || !/^[0-9a-f-]{36}$/i.test(resumePdfId)) return res.status(400).json({ error: `Não há currículo ${language === 'pt' ? 'PT-BR' : 'em inglês'} padrão salvo nem PDF neste perfil.` });
+      const directoryInfo = await fsp.lstat(RESUME_PDF_DIRECTORY).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+      if (directoryInfo?.isSymbolicLink() || (directoryInfo && !directoryInfo.isDirectory())) return res.status(400).json({ error: 'A pasta de currículos do app não é segura.' });
+      pdfPath = path.join(RESUME_PDF_DIRECTORY, `${resumePdfId}.pdf`);
+    }
+    const fileInfo = await fsp.lstat(pdfPath);
+    if (fileInfo.isSymbolicLink() || !fileInfo.isFile() || fileInfo.size > MAX_RESUME_PDF_BYTES) return res.status(400).json({ error: 'O PDF do currículo está inválido ou excede 18 MB.' });
+    const pdf = await fsp.readFile(pdfPath);
+    if (pdf.length < 5 || pdf.subarray(0, 5).toString('ascii') !== '%PDF-') return res.status(400).json({ error: 'O arquivo selecionado não é um PDF válido.' });
+    const result = await sendGmailMessage({ to: to.trim(), subject: subject.trim(), body, pdf, filename: attachmentFilename || 'resume.pdf' });
+    await saveSessionEmailSendStatus(req.body?.sessionId, req.body?.contactId, 'sent').catch((error) => console.warn('Email was sent but its status could not be saved:', error));
+    return res.json({ success: true, messageId: result.id, threadId: result.threadId, sentAt: new Date().toISOString() });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Não foi possível enviar o email pelo Gmail.';
+    await saveSessionEmailSendStatus(req.body?.sessionId, req.body?.contactId, 'failed', message).catch(() => undefined);
+    return res.status(400).json({ error: message });
+  }
+});
+
 app.post('/api/data/reset', async (req: Request, res: Response) => {
   if (req.body?.confirmation !== 'APAGAR DADOS') {
     return res.status(400).json({ error: 'Confirmação de limpeza inválida.' });
@@ -318,7 +665,21 @@ app.post('/api/extract-cv', async (req: Request, res: Response) => {
     }
 
     const profile = await parseResumeWithAI(fullText, (cvLang as 'pt' | 'en') || 'pt', settings);
-    return res.json({ profile, rawText: fullText });
+    let resumePdfId: string | undefined;
+    if (fileBase64 && fileName && (String(fileName).toLowerCase().endsWith('.pdf') || mimeType === 'application/pdf')) {
+      const buffer = Buffer.from(fileBase64, 'base64');
+      if (buffer.length > MAX_RESUME_PDF_BYTES) return res.status(413).json({ error: 'O PDF do currículo deve ter no máximo 18 MB para poder ser anexado ao Gmail.' });
+      if (buffer.length < 5 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') return res.status(400).json({ error: 'O arquivo enviado não parece ser um PDF válido.' });
+      const dataDirectory = path.resolve(process.cwd(), 'data');
+      const dataInfo = await fsp.lstat(dataDirectory).catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? null : Promise.reject(error));
+      if (dataInfo?.isSymbolicLink() || (dataInfo && !dataInfo.isDirectory())) throw new Error('A pasta de dados do app não é segura.');
+      await fsp.mkdir(RESUME_PDF_DIRECTORY, { recursive: true });
+      const resumeDirectoryInfo = await fsp.lstat(RESUME_PDF_DIRECTORY);
+      if (resumeDirectoryInfo.isSymbolicLink() || !resumeDirectoryInfo.isDirectory()) throw new Error('A pasta de currículos do app não é segura.');
+      resumePdfId = randomUUID();
+      await fsp.writeFile(path.join(RESUME_PDF_DIRECTORY, `${resumePdfId}.pdf`), buffer, { flag: 'wx' });
+    }
+    return res.json({ profile, rawText: fullText, resumePdfId });
   } catch (err: unknown) {
     console.error('Error in /api/extract-cv:', err);
     const msg = err instanceof Error ? err.message : String(err);
@@ -640,6 +1001,27 @@ app.get('/api/sessions', async (_req: Request, res: Response) => {
 });
 
 const GLOBAL_SETTINGS_PATH = path.resolve(process.cwd(), 'data', 'global_settings.json');
+function pruneBlacklistedSessionContacts(session: SessionState, settings: JobSettings): { count: number; ids: string[] } {
+  const ids: string[] = [];
+  for (const company of session.companies) {
+    const keep: RecruitmentContact[] = [];
+    for (const contact of company.contacts || []) {
+      if (isBlockedEmailDomain(contact.email, settings)) ids.push(contact.id);
+      else keep.push(contact);
+    }
+    company.contacts = keep;
+  }
+  return { count: ids.length, ids };
+}
+
+async function removeBlacklistedTrackedContacts(settings: JobSettings, sessionId?: string, contactIds: string[] = []): Promise<number> {
+  const removeIds = new Set(contactIds);
+  return removeTrackedContactsMatching((record) => removeIds.has(record.id)
+    || ((sessionId === undefined || record.sessionId === sessionId)
+      && typeof record.email === 'string'
+      && isBlockedEmailDomain(record.email, settings)));
+}
+
 app.get('/api/settings/global', async (_req: Request, res: Response) => {
   try {
     const raw = await fsp.readFile(GLOBAL_SETTINGS_PATH, 'utf-8').catch((err: NodeJS.ErrnoException) => err.code === 'ENOENT' ? '{}' : Promise.reject(err));
@@ -659,16 +1041,57 @@ app.put('/api/settings/global', async (req: Request, res: Response) => {
     await fsp.writeFile(GLOBAL_SETTINGS_PATH, JSON.stringify(settings, null, 2), 'utf-8');
     const listedSections = await listSessionCheckpoints();
     const sections: SessionState[] = [];
+    let removedContacts = 0;
+    const removedIds: string[] = [];
     for (const listed of listedSections) {
       // Keep the live object used by a background runner instead of replacing it with a disk snapshot.
       const section = await loadSessionCheckpoint(listed.sessionId) || listed;
       section.settings = { ...settings };
+      const pruned = pruneBlacklistedSessionContacts(section, settings);
+      removedContacts += pruned.count;
+      removedIds.push(...pruned.ids);
       if (settings.defaultViewLanguage === 'pt' || settings.defaultViewLanguage === 'en') section.profile = { ...section.profile, defaultViewLanguage: settings.defaultViewLanguage };
       await saveSessionCheckpoint(section);
+      broadcastSessionEvent(section.sessionId, 'session_updated', section);
       sections.push(section);
     }
-    return res.json({ settings, updatedSections: sections.length });
+    const removedTrackedContacts = await removeBlacklistedTrackedContacts(settings, undefined, removedIds);
+    return res.json({ settings, updatedSections: sections.length, sessions: sections, removedContacts, removedTrackedContacts });
   } catch (err) { return res.status(500).json({ error: err instanceof Error ? err.message : 'Não foi possível salvar as configurações globais.' }); }
+});
+
+app.post('/api/settings/prune-blacklisted', async (_req: Request, res: Response) => {
+  try {
+    const raw = await fsp.readFile(GLOBAL_SETTINGS_PATH, 'utf-8').catch((error: NodeJS.ErrnoException) => error.code === 'ENOENT' ? '{}' : Promise.reject(error));
+    const globalSettings = JSON.parse(raw) as JobSettings;
+    const listedSections = await listSessionCheckpoints();
+    const sessions: SessionState[] = [];
+    const settingsBySession = new Map<string, JobSettings>();
+    const removedIds = new Set<string>();
+    let removedContacts = 0;
+    for (const listed of listedSections) {
+      const section = await loadSessionCheckpoint(listed.sessionId) || listed;
+      const effectiveSettings = section.settings?.blockedSourceDomains !== undefined ? section.settings : globalSettings;
+      settingsBySession.set(section.sessionId, effectiveSettings);
+      const pruned = pruneBlacklistedSessionContacts(section, effectiveSettings);
+      removedContacts += pruned.count;
+      pruned.ids.forEach((id) => removedIds.add(id));
+      if (pruned.count) {
+        await saveSessionCheckpoint(section);
+        broadcastSessionEvent(section.sessionId, 'session_updated', section);
+      }
+      sessions.push(section);
+    }
+    const removedTrackedContacts = await removeTrackedContactsMatching((record) => {
+      if (removedIds.has(record.id)) return true;
+      if (typeof record.email !== 'string') return false;
+      const effectiveSettings = record.sessionId ? settingsBySession.get(record.sessionId) || globalSettings : globalSettings;
+      return isBlockedEmailDomain(record.email, effectiveSettings);
+    });
+    return res.json({ sessions, removedContacts, removedTrackedContacts });
+  } catch (error) {
+    return res.status(500).json({ error: error instanceof Error ? error.message : 'Não foi possível remover emails blacklistados.' });
+  }
 });
 
 app.patch('/api/session/:id', async (req: Request, res: Response) => {
@@ -800,6 +1223,7 @@ app.post('/api/session/:id/settings', async (req: Request, res: Response) => {
       ...session.settings,
       ...settings,
     };
+    const pruned = pruneBlacklistedSessionContacts(session, session.settings);
 
     // Língua Padrão do "Visualizar": mantém o perfil da sessão em sincronia com as configurações.
     if (settings.defaultViewLanguage === 'pt' || settings.defaultViewLanguage === 'en') {
@@ -821,8 +1245,9 @@ app.post('/api/session/:id/settings', async (req: Request, res: Response) => {
 
     await saveSessionCheckpoint(session);
     broadcastSessionEvent(session.sessionId, 'session_updated', session);
+    const removedTrackedContacts = await removeBlacklistedTrackedContacts(session.settings, session.sessionId, pruned.ids);
 
-    res.json({ success: true, session });
+    res.json({ success: true, session, removedContacts: pruned.count, removedTrackedContacts });
     if (session.settings.generateMaterialsForSpontaneous) {
       void queueSpontaneousMaterials(session.sessionId).catch(err => console.error('Falha na fila de materiais espontâneos:', err));
     }
@@ -931,8 +1356,28 @@ app.delete('/api/saved-profiles/:slot', async (req: Request, res: Response) => {
 app.get('/api/tracking', async (req: Request, res: Response) => {
   try {
     const allContacts = await getAllTrackedContacts();
-    const contacts = req.query.sessionId ? allContacts.filter((c) => c.sessionId === String(req.query.sessionId)) : allContacts;
+    const contacts = req.query.sessionId
+      ? allContacts.filter((c) => c.sessionId === String(req.query.sessionId) || !c.sessionId)
+      : allContacts;
     return res.json({ contacts });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/tracking/bulk-manual', async (req: Request, res: Response) => {
+  try {
+    const emails = Array.isArray(req.body?.emails) ? req.body.emails : [];
+    const status = req.body?.status as string;
+    const allowedStatuses = ['pending', 'contacted', 'interview', 'offer', 'rejected', 'discarded'];
+    if (!emails.length || emails.some((email: unknown) => typeof email !== 'string' || !/^[^\s@]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(email.trim()))) {
+      return res.status(400).json({ error: 'Informe ao menos um e-mail válido.' });
+    }
+    if (!allowedStatuses.includes(status)) return res.status(400).json({ error: 'Status de acompanhamento inválido.' });
+    const uniqueEmails = [...new Set<string>(emails.map((email: string) => email.trim().toLowerCase()))];
+    const result = await bulkInsertManualTrackedContacts(uniqueEmails, status as OutreachStatus);
+    return res.json({ success: true, ...result });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return res.status(500).json({ error: msg });
@@ -1014,10 +1459,59 @@ app.post('/api/tracking/update-status', async (req: Request, res: Response) => {
   }
 });
 
+app.post('/api/tracking/bulk-update-status', async (req: Request, res: Response) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const status = req.body?.status as string;
+    const allowedStatuses = ['pending', 'contacted', 'interview', 'offer', 'rejected', 'discarded'];
+    if (!ids.length || ids.some((id: unknown) => typeof id !== 'string' || !id.trim())) {
+      return res.status(400).json({ error: 'Selecione ao menos um contato.' });
+    }
+    if (!allowedStatuses.includes(status)) return res.status(400).json({ error: 'Status de acompanhamento inválido.' });
+    const updated = await bulkUpdateTrackedContactStatus([...new Set<string>(ids)], status as OutreachStatus);
+
+    const sessionIds = [...new Set(updated.map((contact) => contact.sessionId).filter((id): id is string => !!id))];
+    for (const sessionId of sessionIds) {
+      const session = await loadSessionCheckpoint(sessionId);
+      if (!session) continue;
+      const sessionUpdates = new Map<string, typeof updated[number]>(updated.filter((contact) => contact.sessionId === sessionId).map((contact) => [contact.id, contact] as const));
+      for (const company of session.companies) {
+        for (const contact of company.contacts) {
+          const update = sessionUpdates.get(contact.id);
+          if (!update) continue;
+          contact.outreachStatus = update.status;
+          contact.contactedAt = update.contactedAt;
+          contact.discardedAt = update.discardedAt;
+        }
+      }
+      await saveSessionCheckpoint(session);
+    }
+
+    return res.json({ success: true, updated });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ error: msg });
+  }
+});
+
 app.delete('/api/tracking/:id', async (req: Request, res: Response) => {
   try {
     await removeTrackedContact(req.params.id);
     return res.json({ success: true });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return res.status(500).json({ error: msg });
+  }
+});
+
+app.post('/api/tracking/bulk-delete', async (req: Request, res: Response) => {
+  try {
+    const ids = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    if (!ids.length || ids.some((id: unknown) => typeof id !== 'string' || !id.trim())) {
+      return res.status(400).json({ error: 'Selecione ao menos um contato para excluir.' });
+    }
+    const removedCount = await removeTrackedContacts([...new Set<string>(ids)]);
+    return res.json({ success: true, removedCount });
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     return res.status(500).json({ error: msg });

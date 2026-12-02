@@ -21,6 +21,7 @@ coverage/
 .env
 .env.*
 !.env.example
+client_secret*.json
 
 chaves-apis.json
 

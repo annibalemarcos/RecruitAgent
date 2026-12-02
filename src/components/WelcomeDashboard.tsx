@@ -8,7 +8,7 @@ interface Props {
   sessions: SessionState[];
   trackedCount: number;
   manualEntries: ManualOutreachEntry[];
-  onNavigate: (step: 'input' | 'execution' | 'results' | 'tracking' | 'export' | 'overview' | 'email-materials') => void;
+  onNavigate: (step: 'input' | 'execution' | 'results' | 'tracking' | 'overview' | 'email-materials') => void;
 }
 
 const companyStatusLabel = (status: string) => status || 'Sem status';

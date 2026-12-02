@@ -1,14 +1,13 @@
 import React, { useState } from 'react';
-import { Upload, Play, Users, Download, TrendingUp, LayoutDashboard, Menu, X, Home, Mail } from 'lucide-react';
+import { Upload, Play, Users, TrendingUp, LayoutDashboard, Menu, X, Home, Mail, Settings } from 'lucide-react';
 
-export type StepId = 'home' | 'input' | 'execution' | 'results' | 'tracking' | 'export' | 'overview' | 'email-materials';
+export type StepId = 'home' | 'input' | 'execution' | 'results' | 'tracking' | 'overview' | 'email-materials' | 'settings';
 
 interface StepNavProps {
   currentStep: StepId;
   onStepChange: (step: StepId) => void;
   companiesCount: number;
   contactsCount: number;
-  materialsCount: number;
   trackedCount?: number;
   isExecuting: boolean;
   onOverview: () => void;
@@ -20,7 +19,6 @@ export const StepNav: React.FC<StepNavProps> = ({
   onStepChange,
   companiesCount,
   contactsCount,
-  materialsCount,
   trackedCount = 0,
   isExecuting,
   onOverview,
@@ -47,20 +45,15 @@ export const StepNav: React.FC<StepNavProps> = ({
       icon: Users,
       badge: contactsCount > 0 ? `${contactsCount} contatos` : undefined,
     },
+    { id: 'email-materials', label: '6. Emails & Materiais', icon: Mail, badge: undefined },
+    { id: 'overview', label: '7. Visão Geral', icon: LayoutDashboard, badge: undefined },
     {
       id: 'tracking',
-      label: '4. Acompanhamento & CRM',
+      label: '8. Acompanhamento & CRM',
       icon: TrendingUp,
       badge: trackedCount > 0 ? `${trackedCount} acompanhados` : undefined,
     },
-    {
-      id: 'export',
-      label: '5. Exportação',
-      icon: Download,
-      badge: materialsCount > 0 ? `${materialsCount} prontos` : undefined,
-    },
-    { id: 'email-materials', label: '6. Emails & Materiais', icon: Mail, badge: undefined },
-    { id: 'overview', label: '7. Visão Geral', icon: LayoutDashboard, badge: undefined },
+    { id: 'settings', label: '9. Configurações', icon: Settings },
   ];
 
   return (

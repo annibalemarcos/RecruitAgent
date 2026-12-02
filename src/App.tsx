@@ -10,10 +10,11 @@ import { ExecutionPanel } from './components/ExecutionPanel.tsx';
 import { ContactsTable } from './components/ContactsTable.tsx';
 import { TrackingDashboard } from './components/TrackingDashboard.tsx';
 import { MaterialModal } from './components/MaterialModal.tsx';
-import { ExportPanel } from './components/ExportPanel.tsx';
 import { WelcomeDashboard } from './components/WelcomeDashboard.tsx';
 import { OverviewContactFilters } from './components/OverviewContactFilters.tsx';
 import { EmailMaterialsPage } from './components/EmailMaterialsPage.tsx';
+import { GmailConnectionPanel } from './components/GmailConnectionPanel.tsx';
+import { GmailSendModal, GmailSendItem } from './components/GmailSendModal.tsx';
 import { SAMPLE_PROFILE, SAMPLE_COMPANIES_CSV } from './utils/sampleData.ts';
 import { initGlobalMiddleClick } from './utils/openLink.ts';
 import {
@@ -25,8 +26,9 @@ import {
   GeneratedMaterials,
 } from './types/index.ts';
 import { resolveDefaultViewLanguage } from './utils/viewLanguage.ts';
+import { DEFAULT_BLOCKED_SOURCE_DOMAINS } from './utils/blockedSourceDomains.ts';
 import { getManualOutreachEntries, manualOutreachUpdatedEvent, type ManualOutreachEntry } from './utils/manualOutreach.ts';
-import { Play, ArrowRight, ShieldCheck, Sparkles, AlertCircle, Loader2, RotateCcw, MailSearch, Copy, Check, ChevronDown } from 'lucide-react';
+import { Play, ArrowRight, ShieldCheck, Sparkles, AlertCircle, Loader2, RotateCcw, MailSearch, Copy, Check, ChevronDown, FilePlus2, Send } from 'lucide-react';
 
 const DEFAULT_SETTINGS: JobSettings = {
   maxConcurrentSections: 1,
@@ -42,6 +44,7 @@ const DEFAULT_SETTINGS: JobSettings = {
   geminiModel: 'gemini-3.8-flash',
   generateDualLanguage: true,
   emailBlacklist: ['pr@', 'legal@', 'privacy@'],
+  blockedSourceDomains: [...DEFAULT_BLOCKED_SOURCE_DOMAINS],
 };
 
 const EMPTY_PROFILE: CandidateProfile = {
@@ -70,7 +73,7 @@ const getInitialStep = (): StepId => {
     const params = new URLSearchParams(window.location.search);
     const step = params.get('step') as StepId;
     if (step === '0') return 'home';
-    if (step && ['home', 'input', 'execution', 'results', 'tracking', 'export', 'overview', 'email-materials'].includes(step)) {
+    if (step && ['home', 'input', 'execution', 'results', 'tracking', 'overview', 'email-materials', 'settings'].includes(step)) {
       return step as StepId;
     }
   } catch {}
@@ -99,7 +102,7 @@ export default function App() {
         const params = new URLSearchParams(window.location.search);
         const step = params.get('step') as StepId;
         if (step === '0') setCurrentStepState('home');
-        else if (step && ['home', 'input', 'execution', 'results', 'tracking', 'export', 'overview', 'email-materials'].includes(step)) {
+        else if (step && ['home', 'input', 'execution', 'results', 'tracking', 'overview', 'email-materials'].includes(step)) {
           setCurrentStepState(step as StepId);
         }
       } catch {}
@@ -115,6 +118,10 @@ export default function App() {
   const [overviewTrackedCount, setOverviewTrackedCount] = useState(0);
   const [overviewSelectedContactIds, setOverviewSelectedContactIds] = useState<Set<string>>(new Set());
   const [overviewBulkBusy, setOverviewBulkBusy] = useState(false);
+  const [overviewDraftBusy, setOverviewDraftBusy] = useState(false);
+  const [overviewEmailLanguage, setOverviewEmailLanguage] = useState<'en' | 'pt'>('en');
+  const [overviewSendQueue, setOverviewSendQueue] = useState<GmailSendItem[] | null>(null);
+  const [gmailConnectedForOverview, setGmailConnectedForOverview] = useState(false);
   const [overviewOnlyWithEmail, setOverviewOnlyWithEmail] = useState(false);
   const [overviewHideDuplicates, setOverviewHideDuplicates] = useState(false);
   const [overviewHideHandled, setOverviewHideHandled] = useState(false);
@@ -150,6 +157,14 @@ export default function App() {
       if (storedLayout === 'sidebar' || storedLayout === 'top') loaded.navigationLayout = storedLayout;
       setGlobalSettings(loaded);
       if (!localStorage.getItem('recruitagent_session_id')) setSettings(loaded);
+      fetch('/api/settings/prune-blacklisted', { method: 'POST' }).then((response) => response.ok ? response.json() : null).then((cleanup) => {
+        if (!cleanup?.sessions) return;
+        const cleaned = cleanup.sessions as SessionState[];
+        setSettingsSections(cleaned);
+        setOverviewSessions(cleaned);
+        setSession((current) => current ? cleaned.find((item) => item.sessionId === current.sessionId) || current : null);
+        if (cleanup.removedContacts) setToast(`${cleanup.removedContacts} email(s) de domínio bloqueado removido(s) das seções.`);
+      }).catch(() => {});
     }).catch(() => {});
   }, []);
 
@@ -166,14 +181,19 @@ export default function App() {
         if (!res.ok) throw new Error(data.error || 'Não foi possível salvar a configuração global.');
         setGlobalSettings(data.settings);
         setSettings(data.settings);
-        setSession((current) => current ? { ...current, settings: data.settings } : null);
-        setSettingsSections((current) => current.map((section) => ({ ...section, settings: data.settings })));
+        const updatedSessions = (data.sessions || []) as SessionState[];
+        setSession((current) => current ? updatedSessions.find((item) => item.sessionId === current.sessionId) || { ...current, settings: data.settings } : null);
+        setSettingsSections(updatedSessions.length ? updatedSessions : (current) => current.map((section) => ({ ...section, settings: data.settings })));
+        setOverviewSessions((current) => current.map((section) => updatedSessions.find((item) => item.sessionId === section.sessionId) || section));
+        if (data.removedContacts) setToast(`${data.removedContacts} email(s) de domínio bloqueado removido(s) das seções.`);
       } else {
         const res = await fetch(`/api/session/${scopeId}/settings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ settings: updated }) });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Não foi possível salvar as configurações da seção.');
         if (session?.sessionId === scopeId) { setSession(data.session); setSettings(data.session.settings); }
         setSettingsSections((current) => current.map((section) => section.sessionId === scopeId ? data.session : section));
+        setOverviewSessions((current) => current.map((section) => section.sessionId === scopeId ? data.session : section));
+        if (data.removedContacts) setToast(`${data.removedContacts} email(s) de domínio bloqueado removido(s) da seção.`);
       }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -181,13 +201,16 @@ export default function App() {
     }
   };
 
-  const openSettings = async () => {
-    try {
-      const res = await fetch('/api/sessions');
-      if (res.ok) { const data = await res.json(); setSettingsSections(data.sessions || []); }
-    } catch {}
-    setIsSettingsOpen(true);
-  };
+  const openSettings = () => setCurrentStep('settings');
+
+  useEffect(() => {
+    if (currentStep !== 'settings') return;
+    let cancelled = false;
+    fetch('/api/sessions').then((response) => response.ok ? response.json() : { sessions: [] }).then((data) => {
+      if (!cancelled) setSettingsSections(data.sessions || []);
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [currentStep]);
 
   useEffect(() => {
     if (session) return;
@@ -203,7 +226,6 @@ export default function App() {
       if (draft) { setRawCompanies(draft.rawCompanies || []); setProfile(draft.profile || EMPTY_PROFILE); setSettings(draft.settings || DEFAULT_SETTINGS); }
     } catch {}
   }, []);
-  const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
   const [profilesModal, setProfilesModal] = useState<{ open: boolean; tab: 'save' | 'manage' }>({ open: false, tab: 'save' });
   const [toast, setToast] = useState<string | null>(null);
 
@@ -260,6 +282,7 @@ export default function App() {
 
   const handleOverviewSectionChange = async (sectionId: string) => {
     setOverviewSectionId(sectionId);
+    setOverviewSelectedContactIds(new Set());
     if (sectionId === 'all') return;
     try {
       const res = await fetch(`/api/session/${sectionId}`);
@@ -737,31 +760,12 @@ export default function App() {
   const contactsCount = session
     ? session.companies.reduce((acc, c) => acc + c.contacts.length, 0)
     : 0;
-  const materialsCount = session
-    ? session.companies.reduce(
-        (acc, c) => acc + c.contacts.filter((cnt) => cnt.materialsGenerated).length,
-        0
-      )
-    : 0;
 
   const overviewSelectedSession = overviewSectionId === 'all'
     ? null
     : session?.sessionId === overviewSectionId
       ? session
       : overviewSessions.find((item) => item.sessionId === overviewSectionId) || null;
-  const overviewMetrics = overviewSectionId === 'all'
-    ? {
-        companies: overviewSessions.reduce((sum, item) => sum + item.companies.length, 0),
-        contacts: overviewSessions.reduce((sum, item) => sum + item.companies.reduce((n, company) => n + company.contacts.length, 0), 0),
-        materials: overviewSessions.reduce((sum, item) => sum + item.companies.reduce((n, company) => n + company.contacts.filter((contact) => contact.materialsGenerated).length, 0), 0),
-        tracked: overviewTrackedCount,
-      }
-    : {
-        companies: overviewSelectedSession?.companies.length || 0,
-        contacts: overviewSelectedSession?.companies.reduce((sum, company) => sum + company.contacts.length, 0) || 0,
-        materials: overviewSelectedSession?.companies.reduce((sum, company) => sum + company.contacts.filter((contact) => contact.materialsGenerated).length, 0) || 0,
-        tracked: trackedCount,
-      };
   const overviewScopedSessions = overviewSectionId === 'all' ? overviewSessions : overviewSelectedSession ? [overviewSelectedSession] : [];
   const overviewScopedContacts = overviewScopedSessions.flatMap((item) => item.companies.flatMap((company) => company.contacts.map((contact) => ({ session: item, company, contact }))));
   const overviewEmailOptions = (() => {
@@ -797,7 +801,7 @@ export default function App() {
       if (overviewCompanyStatusFilter !== 'all' && company.status !== overviewCompanyStatusFilter) return false;
       if (overviewClassificationFilter !== 'all' && contact.classification !== overviewClassificationFilter) return false;
       if (overviewOnlyWithVacancies && company.vacanciesFound.length === 0 && !contact.associatedJob) return false;
-      if (query && ![contact.name, contact.email, company.name, company.normalizedUrl, item.name, contact.associatedJob?.title].some((value) => value?.toLocaleLowerCase('pt-BR').includes(query))) return false;
+      if (query && ![contact.email, company.name, company.normalizedUrl, item.name, contact.associatedJob?.title].some((value) => value?.toLocaleLowerCase('pt-BR').includes(query))) return false;
       if (overviewHideDuplicates && email) {
         if (seenEmails.has(email)) return false;
         seenEmails.add(email);
@@ -820,18 +824,6 @@ export default function App() {
   const overviewVisibleSections = overviewFiltersActive
     ? overviewScopedSessions.filter((item) => item.companies.some((company) => overviewVisibleContacts.some((entry) => entry.session.sessionId === item.sessionId && entry.company.id === company.id)))
     : overviewScopedSessions;
-  const overviewMatchedContactsByCompany = new Map<string, RecruitmentContact[]>();
-  for (const entry of overviewVisibleContacts) {
-    const matches = overviewMatchedContactsByCompany.get(entry.company.id) || [];
-    matches.push(entry.contact);
-    overviewMatchedContactsByCompany.set(entry.company.id, matches);
-  }
-  const overviewFilteredSession = overviewSelectedSession ? {
-    ...overviewSelectedSession,
-    companies: overviewSelectedSession.companies
-      .filter((company) => !overviewFiltersActive || overviewMatchedContactsByCompany.has(company.id))
-      .map((company) => ({ ...company, contacts: overviewMatchedContactsByCompany.get(company.id) || [] })),
-  } : null;
   const toggleOverviewContact = (id: string) => setOverviewSelectedContactIds((current) => {
     const next = new Set(current);
     if (next.has(id)) next.delete(id); else next.add(id);
@@ -865,16 +857,41 @@ export default function App() {
     finally { setOverviewBulkBusy(false); }
   };
   const handleOverviewBulkOpenEmails = () => {
-    const ready = overviewSelectedContacts.filter(({ contact }) => contact.email && contact.materials && (contact.outreachStatus || 'pending') === 'pending');
-    if (!ready.length) { setToast('Nenhum selecionado pendente tem email e materiais prontos.'); return; }
-    if (ready.length > 5 && !window.confirm(`Abrir ${ready.length} rascunhos do Gmail em inglês?`)) return;
-    let blocked = 0;
-    ready.forEach(({ contact }) => {
-      const material = contact.materials?.en || contact.materials;
-      const url = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(contact.email!)}&su=${encodeURIComponent(material.subject || '')}&body=${encodeURIComponent(material.coldEmail || '')}`;
-      if (!window.open(url, '_blank', 'noopener,noreferrer')) blocked++;
-    });
-    if (blocked) setToast(`${blocked} rascunho(s) foram bloqueados pelo navegador.`);
+    const ready = overviewSelectedContacts.filter(({ contact }) => contact.email && contact.materials && (contact.outreachStatus || 'pending') === 'pending' && contact.emailSendStatus !== 'sent');
+    if (!ready.length) { setToast('Nenhum selecionado pendente tem email e materiais prontos para envio.'); return; }
+    if (!gmailConnectedForOverview) { setToast('Conecte o Gmail nesta página antes de enviar.'); return; }
+    setOverviewSendQueue(ready.map(({ session, contact }) => {
+      const lang = overviewEmailLanguage;
+      const material = contact.materials?.[lang] || contact.materials;
+      const resumePdfId = lang === 'en' ? session.profile.cvEnPdfId || session.profile.cvPtPdfId : session.profile.cvPtPdfId || session.profile.cvEnPdfId;
+      const filename = lang === 'en' ? session.profile.cvEnFilename || session.profile.cvPtFilename : session.profile.cvPtFilename || session.profile.cvEnFilename;
+      return { key: `${session.sessionId}:${contact.id}:${lang}`, to: contact.email!, subject: material?.subject || '', language: lang, resumeLabel: filename || `Currículo padrão ${lang.toUpperCase()}`, payload: { to: contact.email, subject: material?.subject || '', body: material?.coldEmail || '', language: lang, resumePdfId, filename, sessionId: session.sessionId, contactId: contact.id } };
+    }));
+  };
+
+  const handleOverviewBulkCreateDrafts = async () => {
+    const ready = overviewSelectedContacts.filter(({ contact }) => contact.email && contact.materials);
+    if (!ready.length) { setToast('Nenhum contato selecionado tem email e material prontos para criar rascunho.'); return; }
+    if (!gmailConnectedForOverview) { setToast('Conecte o Gmail nesta página antes de criar rascunhos.'); return; }
+    setOverviewDraftBusy(true);
+    let created = 0;
+    const failures: string[] = [];
+    const failedIds: string[] = [];
+    for (const { session, contact } of ready) {
+      const lang = overviewEmailLanguage;
+      const material = contact.materials?.[lang] || contact.materials;
+      const resumePdfId = lang === 'en' ? session.profile.cvEnPdfId || session.profile.cvPtPdfId : session.profile.cvPtPdfId || session.profile.cvEnPdfId;
+      const filename = lang === 'en' ? session.profile.cvEnFilename || session.profile.cvPtFilename : session.profile.cvPtFilename || session.profile.cvEnFilename;
+      try {
+        const response = await fetch('/api/gmail/drafts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to: contact.email, subject: material?.subject || '', body: material?.coldEmail || '', language: lang, resumePdfId, filename, sessionId: session.sessionId, contactId: contact.id }) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Falha ao criar rascunho.');
+        created++;
+      } catch (error) { failedIds.push(contact.id); failures.push(`${contact.email}: ${error instanceof Error ? error.message : 'Falha ao criar rascunho.'}`); }
+    }
+    setOverviewDraftBusy(false);
+    setOverviewSelectedContactIds(new Set(failedIds));
+    setToast(`Rascunhos criados: ${created} de ${ready.length}.${failures.length ? ` Falhas: ${failures.slice(0, 3).join('; ')}${failures.length > 3 ? ` e mais ${failures.length - 3}` : ''}` : ''}`);
   };
 
   const handleOverviewBulkDiscard = async () => {
@@ -903,7 +920,6 @@ export default function App() {
           setSettingsSections((current) => current.map((item) => item.sessionId === updated.sessionId ? updated : item));
           setSession((current) => current?.sessionId === updated.sessionId ? updated : current);
         }}
-        onOpenSettings={openSettings}
         onSaveProfile={() => setProfilesModal({ open: true, tab: 'save' })}
         onOpenProfiles={() => setProfilesModal({ open: true, tab: 'manage' })}
         onSelectSession={async (selected) => {
@@ -929,7 +945,6 @@ export default function App() {
         onStepChange={setCurrentStep}
         companiesCount={companiesCount}
         contactsCount={contactsCount}
-        materialsCount={materialsCount}
         trackedCount={trackedCount}
         isExecuting={session?.status === 'running'}
         onOverview={() => setCurrentStep('overview')}
@@ -942,7 +957,6 @@ export default function App() {
         onStepChange={setCurrentStep}
         companiesCount={companiesCount}
         contactsCount={contactsCount}
-        materialsCount={materialsCount}
         trackedCount={trackedCount}
         isExecuting={session?.status === 'running'}
         onOverview={() => setCurrentStep('overview')}
@@ -970,7 +984,7 @@ export default function App() {
           <WelcomeDashboard sessions={overviewSessions} trackedCount={overviewTrackedCount} manualEntries={manualOutreachEntries} onNavigate={setCurrentStep} />
         )}
 
-        {currentStep === 'email-materials' && <EmailMaterialsPage />}
+        {currentStep === 'email-materials' && <EmailMaterialsPage profile={profile} />}
 
         {currentStep === 'input' && (
           <div className="space-y-6">
@@ -1070,7 +1084,7 @@ export default function App() {
                 onViewResults={() => setCurrentStep('results')}
                 onGenerateAllPending={handleGenerateAllPending}
                 isGeneratingAllPending={isGeneratingAllPending}
-                onOpenSettings={() => setIsSettingsOpen(true)}
+                onOpenSettings={openSettings}
               />
             ) : (
               <div className="p-12 text-center bg-slate-900/60 rounded-2xl border border-slate-800">
@@ -1129,9 +1143,6 @@ export default function App() {
                   setCurrentStep('tracking');
                   refreshTrackedCount();
                 }}
-                onNavigateToExport={() => {
-                  setCurrentStep('export');
-                }}
               />
             ) : (
               <div className="p-12 text-center bg-slate-900/60 rounded-2xl border border-slate-800">
@@ -1153,6 +1164,10 @@ export default function App() {
 
         {currentStep === 'overview' && (
           <div className="space-y-6">
+            <section className="flex flex-col gap-3 rounded-2xl border border-blue-500/20 bg-gradient-to-r from-blue-950/70 to-slate-900 p-5 sm:flex-row sm:items-center sm:justify-between">
+              <div><h1 className="text-lg font-bold text-white">Visão Geral</h1><p className="mt-1 text-xs text-slate-400">Resumo e ações rápidas sobre contatos de uma ou de todas as seções. O acompanhamento detalhado fica no CRM.</p></div>
+              <button type="button" onClick={() => setCurrentStep('tracking')} className="shrink-0 rounded-lg border border-emerald-700/60 bg-emerald-950/50 px-3 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/60">Abrir Acompanhamento & CRM</button>
+            </section>
             <div className="flex flex-col sm:flex-row sm:items-center gap-2">
               <label htmlFor="overview-section-filter" className="text-xs font-semibold text-slate-300">Filtrar por seção</label>
               <select id="overview-section-filter" value={overviewSectionId} onChange={(event) => void handleOverviewSectionChange(event.target.value)} className="w-full sm:w-80 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-white focus:border-blue-500 focus:outline-none">
@@ -1160,19 +1175,11 @@ export default function App() {
                 {overviewSessions.map((item) => <option key={item.sessionId} value={item.sessionId}>{item.name || 'Seção sem nome'}</option>)}
               </select>
             </div>
-            <section className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-5">
               {[['Empresas', overviewFilteredMetrics.companies], ['Contatos', overviewFilteredMetrics.contacts], ['Materiais gerados', overviewFilteredMetrics.materials], ['Acompanhamentos', overviewFilteredMetrics.tracked], ['Entradas manuais', manualOutreachEntries.length]].map(([label, value]) => <div key={label} className="rounded-xl border border-slate-800 bg-slate-900 p-5"><div className="text-xs text-slate-400">{label}</div><div className="mt-2 text-2xl font-bold text-white">{value}</div></div>)}
             </section>
-            <details className="group rounded-xl border border-slate-800 bg-slate-900">
-              <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-5 [&::-webkit-details-marker]:hidden">
-                <div><h2 className="text-sm font-semibold text-white">Entradas manuais do gerador</h2><p className="mt-1 text-[11px] text-slate-500">Registros criados manualmente, separados dos contatos encontrados nas pesquisas.</p></div>
-                <div className="flex shrink-0 items-center gap-3"><span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300">{manualOutreachEntries.length}</span><ChevronDown className="h-4 w-4 text-slate-400 transition-transform group-open:rotate-180" /></div>
-              </summary>
-              <div className="border-t border-slate-800 p-5 pt-4">
-                <div className="mb-3 flex justify-end"><button type="button" onClick={() => setCurrentStep('email-materials')} className="text-xs font-semibold text-blue-300 hover:text-blue-200">Abrir gerador</button></div>
-                {manualOutreachEntries.length ? <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{[...manualOutreachEntries].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).map((entry) => <div key={entry.email} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3"><div className="flex items-center justify-between gap-2"><strong className="truncate text-xs text-slate-200">{entry.company}</strong><div className="flex shrink-0 items-center gap-1.5"><span className={`rounded-full px-2 py-1 text-[10px] ${entry.status === 'contacted' ? 'bg-emerald-500/15 text-emerald-300' : 'bg-slate-800 text-slate-300'}`}>{entry.status === 'contacted' ? 'Contactado' : 'Pendente'}</span><span className="rounded-full bg-slate-800 px-2 py-1 text-[10px] text-slate-300">{entry.language === 'pt' ? 'PT-BR' : 'English'}</span></div></div><p className="mt-1 truncate text-[11px] text-slate-400">{entry.email}</p><p className="mt-1 text-[10px] text-slate-500">Gerado em {new Date(entry.createdAt).toLocaleString('pt-BR')}</p></div>)}</div> : <p className="rounded-lg border border-dashed border-slate-700 p-5 text-center text-xs text-slate-500">Nenhuma entrada manual gerada ainda.</p>}
-              </div>
-            </details>
+            {manualOutreachEntries.length > 0 && <button type="button" onClick={() => setCurrentStep('email-materials')} className="w-full rounded-xl border border-fuchsia-900/50 bg-fuchsia-950/20 px-4 py-3 text-left text-xs text-fuchsia-200 hover:bg-fuchsia-950/40">{manualOutreachEntries.length} entrada(s) manual(is) no Gerador de Emails <span className="ml-2 font-semibold">Abrir gerador →</span></button>}
+            <GmailConnectionPanel onStatusChange={setGmailConnectedForOverview} />
             <OverviewContactFilters
               scopeDescription={overviewSectionId === 'all' ? 'Refine os resultados de todas as seções.' : `Refine os resultados da seção ${overviewSelectedSession?.name || 'selecionada'}.`}
               search={overviewSearch} emailFilter={overviewEffectiveEmailFilter} useEmailWhitelist={overviewUseEmailWhitelist}
@@ -1188,11 +1195,11 @@ export default function App() {
               onHideHandledChange={setOverviewHideHandled}
               onClear={() => { setOverviewSearch(''); setOverviewEmailFilter('all'); setOverviewUseEmailWhitelist(false); setOverviewContactStatusFilter('all'); setOverviewCompanyStatusFilter('all'); setOverviewClassificationFilter('all'); setOverviewOnlyWithEmail(false); setOverviewOnlyWithVacancies(false); setOverviewHideDuplicates(false); setOverviewHideHandled(false); }}
             />
-            {overviewSectionId === 'all' ? <>
-              <details className="group rounded-xl border border-slate-800 bg-slate-900">
+            <section className="space-y-4">
+              {overviewSectionId === 'all' && <details className="group rounded-xl border border-slate-800 bg-slate-900">
                 <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-5 [&::-webkit-details-marker]:hidden"><div><h2 className="text-base font-semibold text-white">Seções incluídas</h2><p className="mt-1 text-[11px] text-slate-500">Abra uma seção para ver o progresso e os totais.</p></div><div className="flex shrink-0 items-center gap-3"><span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-300">{overviewVisibleSections.length}</span><ChevronDown className="h-4 w-4 text-slate-400 transition-transform group-open:rotate-180" /></div></summary>
                 <div className="grid gap-3 border-t border-slate-800 p-5 pt-4 sm:grid-cols-2 lg:grid-cols-3">{overviewVisibleSections.map((item) => { const visibleGroups = overviewCompanyGroups.filter((group) => group.session.sessionId === item.sessionId); const visibleCompanies = overviewFiltersActive ? visibleGroups.length : item.companies.length; const visibleContacts = overviewFiltersActive ? visibleGroups.reduce((sum, group) => sum + group.contacts.length, 0) : item.companies.reduce((sum, company) => sum + company.contacts.length, 0); const done = item.status === 'completed' ? 100 : visibleCompanies ? Math.round(item.companies.filter((company) => company.status !== 'Pendente' && (!overviewFiltersActive || visibleGroups.some((group) => group.company.id === company.id))).length / visibleCompanies * 100) : 0; return <button key={item.sessionId} type="button" onClick={() => void handleOverviewSectionChange(item.sessionId)} className="text-left rounded-lg border border-slate-700 bg-slate-950/60 p-4 hover:border-blue-500/60"><div className="flex justify-between gap-3"><strong className="text-sm text-slate-100 truncate">{item.name || 'Seção sem nome'}</strong><span className="text-xs text-slate-400">{done}%</span></div><div className="mt-2 text-xs text-slate-400">{visibleCompanies} empresas · {visibleContacts} contatos</div></button>; })}{!overviewVisibleSections.length && <p className="text-xs text-slate-400">Nenhuma seção corresponde aos filtros.</p>}</div>
-              </details>
+              </details>}
               <section className="rounded-xl border border-slate-800 bg-slate-900 p-5">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-950/70 p-3 rounded-xl border border-slate-800 mb-4">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1201,10 +1208,12 @@ export default function App() {
                   {overviewCopyMessage && <span role="status" className="text-xs text-emerald-300">{overviewCopyMessage}</span>}
                   </div>
                   {overviewSelectedContacts.length > 0 && <div className="flex flex-wrap gap-2">
+                    <label className="flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300">Idioma<select aria-label="Idioma das ações de email da Visão Geral" value={overviewEmailLanguage} onChange={(event) => setOverviewEmailLanguage(event.target.value as 'en' | 'pt')} className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-white"><option value="en">English</option><option value="pt">Português</option></select></label>
                     <button type="button" disabled={!overviewSelectedEmails.length} onClick={() => void copyOverviewEmails(overviewSelectedEmails, 'bulk')} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold text-cyan-200 bg-cyan-950/70 border border-cyan-700/70 disabled:opacity-50">{overviewCopiedEmail === 'bulk' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}{overviewCopiedEmail === 'bulk' ? 'Copiado' : `Copiar emails (${overviewSelectedEmails.length})`}</button>
-                    <button type="button" disabled={overviewBulkBusy} onClick={() => void handleOverviewBulkDiscard()} className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-rose-600 disabled:opacity-50">Descartar ({overviewSelectedContacts.length})</button>
-                    <button type="button" disabled={overviewBulkBusy} onClick={() => void handleOverviewBulkContacted()} className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-emerald-600 disabled:opacity-50">Contactados ({overviewSelectedContacts.length})</button>
-                    <button type="button" onClick={handleOverviewBulkOpenEmails} className="px-3 py-1.5 rounded-lg text-xs font-bold text-red-200 bg-red-950/70 border border-red-700/70">Gmail EN ({overviewSelectedContacts.length})</button>
+                    <button type="button" disabled={!overviewSelectedContacts.length || overviewDraftBusy || overviewSendQueue !== null} onClick={() => void handleOverviewBulkCreateDrafts()} className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-500/10 px-3 py-1.5 text-xs font-bold text-blue-200 hover:bg-blue-500/20 disabled:opacity-50"><FilePlus2 className="h-3.5 w-3.5" />{overviewDraftBusy ? 'Criando rascunhos…' : `Criar rascunhos (${overviewSelectedContacts.length})`}</button>
+                    <button type="button" disabled={!overviewSelectedContacts.length || overviewBulkBusy || overviewSendQueue !== null || overviewDraftBusy} onClick={handleOverviewBulkOpenEmails} className="inline-flex items-center gap-1.5 rounded-lg border border-red-700/70 bg-red-950/70 px-3 py-1.5 text-xs font-bold text-red-200 hover:bg-red-900/70 disabled:opacity-50"><Send className="h-3.5 w-3.5" />Enviar direto ({overviewSelectedContacts.length})</button>
+                    <button type="button" disabled={overviewBulkBusy || overviewDraftBusy || overviewSendQueue !== null} onClick={() => void handleOverviewBulkDiscard()} className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-rose-600 disabled:opacity-50">Descartar</button>
+                    <button type="button" disabled={overviewBulkBusy || overviewDraftBusy || overviewSendQueue !== null} onClick={() => void handleOverviewBulkContacted()} className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-emerald-600 disabled:opacity-50">Contactados</button>
                   </div>}
                 </div>
                 <div className="max-h-[38rem] overflow-auto space-y-2">
@@ -1212,65 +1221,43 @@ export default function App() {
                     const selected = contacts.length > 0 && contacts.every((contact) => overviewSelectedContactIds.has(contact.id));
                     return <div key={`${item.sessionId}:${company.id}`} className={`rounded-xl border ${selected ? 'border-emerald-500/70 bg-emerald-950/10' : 'border-slate-800 bg-slate-950/50'} p-3`}>
                       <div className="flex items-center gap-2 text-xs"><input type="checkbox" aria-label={`Selecionar todos de ${company.name}`} checked={selected} onChange={(event) => setOverviewSelectedContactIds((current) => { const next = new Set(current); contacts.forEach((contact) => event.target.checked ? next.add(contact.id) : next.delete(contact.id)); return next; })} /><strong className="text-slate-100">{company.name}</strong><span className="text-slate-500">· {item.name || 'Seção sem nome'} · {contacts.length} contato(s)</span></div>
-                      {contacts.length > 0 && <div className="mt-2 ml-6 space-y-1">{contacts.map((contact) => <div key={contact.id} className="flex min-w-0 items-center gap-2 text-[11px] text-slate-300"><input aria-label={`Selecionar ${contact.email || contact.name || 'contato'}`} type="checkbox" checked={overviewSelectedContactIds.has(contact.id)} onChange={() => toggleOverviewContact(contact.id)} /><span className="min-w-0 truncate">{contact.email || contact.name || 'Sem email'}</span>{contact.email && <button type="button" aria-label={`Copiar ${contact.email}`} title="Copiar email" onClick={() => void copyOverviewEmails([contact.email], contact.id)} className="inline-flex shrink-0 items-center rounded px-1.5 py-1 text-cyan-300 hover:bg-slate-800">{overviewCopiedEmail === contact.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}</button>}<span className="shrink-0 text-slate-500">{contact.outreachStatus === 'contacted' ? 'Enviado' : contact.outreachStatus === 'discarded' ? 'Removido' : contact.outreachStatus === 'interview' ? 'Entrevista' : contact.outreachStatus === 'offer' ? 'Oferta' : contact.outreachStatus === 'rejected' ? 'Rejeitado' : 'Pendente'}</span></div>)}</div>}
+                      {contacts.length > 0 && <div className="mt-2 ml-6 space-y-1">{contacts.map((contact) => <div key={contact.id} className="flex min-w-0 items-center gap-2 text-[11px] text-slate-300"><input aria-label={`Selecionar ${contact.email || 'contato'}`} type="checkbox" checked={overviewSelectedContactIds.has(contact.id)} onChange={() => toggleOverviewContact(contact.id)} /><span className="min-w-0 truncate">{contact.email || 'Sem email'}</span>{contact.email && <button type="button" aria-label={`Copiar ${contact.email}`} title="Copiar email" onClick={() => void copyOverviewEmails([contact.email], contact.id)} className="inline-flex shrink-0 items-center rounded px-1.5 py-1 text-cyan-300 hover:bg-slate-800">{overviewCopiedEmail === contact.id ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}</button>}<span className="shrink-0 text-slate-500">{contact.emailSendStatus === 'sent' ? 'Email enviado' : contact.emailSendStatus === 'failed' ? 'Falha no envio' : contact.outreachStatus === 'contacted' ? 'Contactado' : contact.outreachStatus === 'discarded' ? 'Removido' : contact.outreachStatus === 'interview' ? 'Entrevista' : contact.outreachStatus === 'offer' ? 'Oferta' : contact.outreachStatus === 'rejected' ? 'Rejeitado' : 'Pendente'}</span></div>)}</div>}
                     </div>;
                   })}
                   {overviewVisibleContacts.length === 0 && <div className="flex min-h-36 flex-col items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-950/40 px-4 py-7 text-center"><MailSearch className="mb-2 h-7 w-7 text-slate-500" /><p className="text-sm font-medium text-slate-300">{overviewScopedContacts.length === 0 ? 'Nenhum contato nesta seção' : 'Nenhum contato corresponde aos filtros'}</p><p className="mt-1 text-xs text-slate-500">{overviewScopedContacts.length === 0 ? 'Escolha outra seção ou inicie uma pesquisa.' : 'Limpe ou ajuste os filtros para ver mais resultados.'}</p></div>}
                 </div>
               </section>
-            </> : <div className="rounded-xl border border-slate-800 bg-slate-900 p-5"><h2 className="text-base font-semibold text-white mb-3">Contatos e materiais da seção</h2>{overviewFilteredSession ? <ContactsTable session={overviewFilteredSession} hideFilters visibleContactIds={new Set(overviewVisibleContacts.map(({ contact }) => contact.id))} onOpenMaterialModal={(cnt, comp) => { setModalContact(cnt); setModalCompany(comp); }} onGenerateContactMaterials={handleGenerateContactMaterials} onGenerateAllPending={handleGenerateAllPending} isGeneratingAllPending={isGeneratingAllPending} onNavigateToTracking={() => setCurrentStep('tracking')} onNavigateToExport={() => setCurrentStep('export')} /> : <p className="text-xs text-slate-400">Carregando seção...</p>}</div>}
-            <TrackingDashboard session={overviewSectionId === 'all' ? null : overviewSelectedSession} onNavigateToResults={() => setCurrentStep('results')} />
+            </section>
           </div>
         )}
 
-        {/* STEP 5: EXPORT PANEL */}
-        {currentStep === 'export' && (
-          <>
-            {isRecoveringSession ? (
-              <div className="flex flex-col items-center justify-center p-12 bg-slate-900/60 rounded-2xl border border-slate-800 text-center space-y-3">
-                <Loader2 className="w-8 h-8 text-blue-400 animate-spin" />
-                <h3 className="text-base font-semibold text-white">Recuperando sessão...</h3>
-                <p className="text-xs text-slate-400">Carregando dados para exportação...</p>
-              </div>
-            ) : session ? (
-              <ExportPanel session={session} />
-            ) : (
-              <div className="p-12 text-center bg-slate-900/60 rounded-2xl border border-slate-800">
-                <p className="text-sm text-slate-400">
-                  Execute a pesquisa primeiro para habilitar o download das planilhas e do arquivo ZIP.
-                </p>
-              </div>
-            )}
-          </>
+        {currentStep === 'settings' && (
+          <SettingsModal
+            onResetData={async () => {
+              const response = await fetch('/api/data/reset', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ confirmation: 'APAGAR DADOS' }),
+              });
+              const result = await response.json();
+              if (!response.ok || !result.success) throw new Error(result.error || 'Não foi possível limpar os dados.');
+              eventSourceRef.current?.close();
+              eventSourceRef.current = null;
+              localStorage.removeItem('recruitagent_session_id');
+              const url = new URL(window.location.href);
+              url.searchParams.set('step', 'input');
+              window.location.replace(url.toString());
+            }}
+            isOpen
+            onClose={() => setCurrentStep('tracking')}
+            settings={{ ...globalSettings, defaultViewLanguage: resolveDefaultViewLanguage(globalSettings) }}
+            sections={settingsSections.map(({ sessionId, name }) => ({ sessionId, name }))}
+            settingsByScope={{ global: globalSettings, ...Object.fromEntries(settingsSections.map((section) => [section.sessionId, section.settings])) }}
+            onSave={handleSaveSettingsScope}
+          />
         )}
       </main>
       </div>
-
-      {/* Settings Modal */}
-      <SettingsModal
-        onResetData={async () => {
-          const response = await fetch('/api/data/reset', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ confirmation: 'APAGAR DADOS' }),
-          });
-          const result = await response.json();
-          if (!response.ok || !result.success) throw new Error(result.error || 'Não foi possível limpar os dados.');
-          eventSourceRef.current?.close();
-          eventSourceRef.current = null;
-          localStorage.removeItem('recruitagent_session_id');
-          const url = new URL(window.location.href);
-          url.searchParams.set('step', 'input');
-          // Reload also drops stale fetch callbacks, filters and cached modal state.
-          window.location.replace(url.toString());
-        }}
-        isOpen={isSettingsOpen}
-        onClose={() => setIsSettingsOpen(false)}
-        settings={{ ...globalSettings, defaultViewLanguage: resolveDefaultViewLanguage(globalSettings) }}
-        sections={settingsSections.map(({ sessionId, name }) => ({ sessionId, name }))}
-        settingsByScope={{ global: globalSettings, ...Object.fromEntries(settingsSections.map((section) => [section.sessionId, section.settings])) }}
-        onSave={handleSaveSettingsScope}
-      />
 
       {/* Perfis salvos (empresas + perfil do candidato + configurações) */}
       <SavedProfilesModal
@@ -1304,6 +1291,21 @@ export default function App() {
         }}
         onSaveEdits={handleSaveMaterialEdits}
       />
+      {overviewSendQueue && <GmailSendModal
+        items={overviewSendQueue}
+        onClose={() => setOverviewSendQueue(null)}
+        onSend={async (item) => {
+          const response = await fetch('/api/gmail/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(item.payload) });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Falha ao enviar pelo Gmail.');
+        }}
+        onResult={(item, status) => {
+          const sessionId = String(item.payload.sessionId || '');
+          const contactId = String(item.payload.contactId || '');
+          const sentAt = status === 'sent' ? new Date().toISOString() : undefined;
+          setOverviewSessions((current) => current.map((entry) => entry.sessionId !== sessionId ? entry : ({ ...entry, companies: entry.companies.map((company) => ({ ...company, contacts: company.contacts.map((contact) => contact.id !== contactId ? contact : ({ ...contact, emailSendStatus: status, emailSentAt: sentAt, emailSendError: undefined, ...(status === 'sent' && (!contact.outreachStatus || contact.outreachStatus === 'pending') ? { outreachStatus: 'contacted' as const, contactedAt: sentAt } : {}) })) })) })));
+        }}
+      />}
     </div>
   );
 }

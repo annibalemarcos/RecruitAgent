@@ -1,5 +1,6 @@
 import { API_KEY_FIELDS, exportConfig, importConfig } from '../apiCredentialsJson.js';
 import { IntegrationSettings } from './IntegrationSettings.js';
+import { GmailOAuthSettings } from './GmailOAuthSettings.js';
 import React, { useState } from 'react';
 import {
   X,
@@ -21,6 +22,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { JobSettings } from '../types/index.js';
+import { DEFAULT_BLOCKED_SOURCE_DOMAINS } from '../utils/blockedSourceDomains.js';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -38,6 +40,11 @@ interface TestResult {
   latencyMs?: number;
 }
 
+const withSourceBlacklistDefaults = (value: JobSettings): JobSettings => ({
+  ...value,
+  blockedSourceDomains: value.blockedSourceDomains ?? [...DEFAULT_BLOCKED_SOURCE_DOMAINS],
+});
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
@@ -47,7 +54,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSave,
   onResetData,
 }) => {
-  const [localSettings, setLocalSettings] = useState<JobSettings>(settings);
+  const [localSettings, setLocalSettings] = useState<JobSettings>(() => withSourceBlacklistDefaults(settings));
   const [scopeId, setScopeId] = useState('global');
   const [exportScope, setExportScope] = useState('global');
   const [importScope, setImportScope] = useState('global');
@@ -68,7 +75,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setScopeId('global');
       setExportScope('global');
       setImportScope('global');
-      setLocalSettings(settingsByScope.global || settings);
+      setLocalSettings(withSourceBlacklistDefaults(settingsByScope.global || settings));
     }
     setTransferMessage('');
     setGeminiTest({ status: 'idle' });
@@ -102,7 +109,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const parseConfig = (value: unknown) => importConfig(typeof value === 'string' ? value : JSON.stringify(value));
       const apply = async (target: string, value: unknown) => {
         const imported = parseConfig(value);
-        const merged = { ...(settingsByScope[target] || settingsByScope.global || settings), ...imported } as JobSettings;
+        const merged = withSourceBlacklistDefaults({ ...(settingsByScope[target] || settingsByScope.global || settings), ...imported } as JobSettings);
         await onSave(merged, target);
         if (target === scopeId) setLocalSettings(merged);
         return imported;
@@ -128,7 +135,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             : (parsed.sections || []).find((item: any) => item.sessionId === importScope || (item.name || '').trim().toLowerCase() === sections.find((section) => section.sessionId === importScope)?.name?.trim().toLowerCase())?.config || parsed.global
           : parsed;
         imported = await apply(importScope, source);
-        if (scopeId !== importScope) { setScopeId(importScope); setLocalSettings({ ...(settingsByScope[importScope] || settingsByScope.global || settings), ...imported }); }
+        if (scopeId !== importScope) { setScopeId(importScope); setLocalSettings(withSourceBlacklistDefaults({ ...(settingsByScope[importScope] || settingsByScope.global || settings), ...imported } as JobSettings)); }
       }
       setGeminiTest({ status:'idle' }); setOpenaiTest({ status:'idle' }); setPerplexityTest({ status:'idle' });
       const keyCount = API_KEY_FIELDS.filter(field => imported[field]).length;
@@ -176,7 +183,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleExportConfig = () => {
-    const configFor = (id: string) => settingsByScope[id] || (id === scopeId ? localSettings : settingsByScope.global) || settings;
+  const configFor = (id: string) => withSourceBlacklistDefaults(settingsByScope[id] || (id === scopeId ? localSettings : settingsByScope.global) || settings);
     const content = exportScope === 'all'
       ? JSON.stringify({ format: 'recruitment-config-bundle', version: 1, global: JSON.parse(exportConfig(configFor('global'))), sections: sections.map((section) => ({ sessionId: section.sessionId, name: section.name || 'Seção sem nome', config: JSON.parse(exportConfig(configFor(section.sessionId))) })) }, null, 2) + '\n'
       : exportConfig(configFor(exportScope));
@@ -248,12 +255,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm">
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-xl max-h-[90vh] overflow-y-auto p-5 sm:p-6 shadow-2xl relative">
-        <div className="flex items-center justify-between pb-4 border-b border-slate-800 sticky top-0 bg-slate-900 z-10">
+    <div className="w-full max-w-6xl mx-auto">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full p-5 sm:p-7 shadow-xl relative">
+        <div className="flex items-center justify-between gap-4 pb-4 border-b border-slate-800">
           <div className="flex items-center gap-2">
             <Sliders className="w-5 h-5 text-blue-400" />
-            <h3 className="text-base font-bold text-white">Configurações de Pesquisa & IA</h3>
+            <div>
+              <h2 className="text-lg font-bold text-white">Configurações do RecruitAgent</h2>
+              <p className="mt-1 text-xs text-slate-400">Pesquisa, integrações, Gmail OAuth e dados do aplicativo.</p>
+            </div>
           </div>
           <button
             type="button"
@@ -265,16 +275,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="py-4 space-y-5 text-xs">
-          <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
+          <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+            <summary className="flex cursor-pointer list-none items-center justify-between rounded-xl px-4 py-3 font-bold text-slate-200 hover:bg-slate-900/70 [&::-webkit-details-marker]:hidden">
+              <span>Escopo das configurações</span><span className="text-slate-500 transition group-open:rotate-180">⌄</span>
+            </summary>
+            <div className="space-y-2 border-t border-slate-800 p-4">
             <label htmlFor="settings-scope" className="block font-bold text-slate-200">Configuração que você está editando</label>
-            <select id="settings-scope" value={scopeId} onChange={(event) => { const next = event.target.value; setScopeId(next); setLocalSettings(settingsByScope[next] || settingsByScope.global || settings); setTransferMessage(''); }} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500">
+            <select id="settings-scope" value={scopeId} onChange={(event) => { const next = event.target.value; setScopeId(next); setLocalSettings(withSourceBlacklistDefaults(settingsByScope[next] || settingsByScope.global || settings)); setTransferMessage(''); }} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-200 focus:outline-none focus:border-blue-500">
               <option value="global">Global · compartilhada por todas as seções</option>
               {sections.map((section) => <option key={section.sessionId} value={section.sessionId}>{section.name || 'Seção sem nome'} · configuração própria</option>)}
             </select>
             <p className="text-[11px] text-slate-400">Salvar a configuração Global aplica seus ajustes a todas as seções. Escolha uma seção para alterar somente ela.</p>
-          </div>
-          <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-3">
-            <div className="font-bold text-slate-200">Importar / exportar configurações</div>
+            </div>
+          </details>
+          <details className="group rounded-xl border border-slate-800 bg-slate-950/50" open>
+            <summary className="flex cursor-pointer list-none items-center justify-between rounded-xl px-4 py-3 font-bold text-slate-200 hover:bg-slate-900/70 [&::-webkit-details-marker]:hidden">
+              <span>Importar / exportar configurações</span><span className="text-slate-500 transition group-open:rotate-180">⌄</span>
+            </summary>
+            <div className="space-y-3 border-t border-slate-800 p-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <label className="text-[11px] text-slate-400">Exportar
                 <select value={exportScope} onChange={(event) => setExportScope(event.target.value)} className="mt-1 w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-slate-200">
@@ -297,9 +315,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <p className="text-slate-400">Inclui as chaves de API, os modelos e todos os ajustes desta tela (provedores, busca web, limites e opções de geração). A importação preserva campos ausentes ou vazios e só vale depois de Salvar. Também aceita o antigo chaves-apis.json. Chaves do .env não são incluídas no download.</p>
             <p className="text-amber-300">O JSON contém suas chaves em texto aberto. Guarde em local seguro e não compartilhe.</p>
             {transferMessage && <p role="status" className="text-blue-300">{transferMessage}</p>}
-          </div>
+            </div>
+          </details>
           {/* AI Providers Section */}
-          <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-4">
+          <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+            <summary className="flex cursor-pointer list-none items-center justify-between rounded-xl px-4 py-3 font-bold text-slate-200 hover:bg-slate-900/70 [&::-webkit-details-marker]:hidden">
+              <span>Motores de Inteligência Artificial</span><span className="text-slate-500 transition group-open:rotate-180">⌄</span>
+            </summary>
+            <div className="space-y-4 border-t border-slate-800 p-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 font-bold text-slate-200">
                 <Bot className="w-4 h-4 text-cyan-400" />
@@ -664,8 +687,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </span>
               </label>
             </div>
-          </div>
+            </div>
+          </details>
 
+          <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+            <summary className="flex cursor-pointer list-none items-center justify-between rounded-xl px-4 py-3 font-bold text-slate-200 hover:bg-slate-900/70 [&::-webkit-details-marker]:hidden">
+              <span>Idioma, aparência, integrações e filtros</span><span className="text-slate-500 transition group-open:rotate-180">⌄</span>
+            </summary>
+            <div className="space-y-4 border-t border-slate-800 p-4">
           {/* Língua Padrão do seletor "Visualizar" */}
           <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
             <label htmlFor="default-view-language" className="block font-bold text-slate-200">
@@ -703,6 +732,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <IntegrationSettings settings={localSettings} onChange={setLocalSettings} />
 
+          <GmailOAuthSettings />
+
           <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
             <label htmlFor="navigation-layout" className="block font-bold text-slate-200">Navegação do app</label>
             <select id="navigation-layout" value={localSettings.navigationLayout === 'sidebar' ? 'sidebar' : 'top'} onChange={(event) => {
@@ -730,6 +761,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <p className="text-[11px] text-slate-500">A lista será incluída no JSON de configurações e nos perfis salvos que incluem configurações.</p>
           </div>
 
+          <div className="p-4 rounded-xl bg-slate-950/80 border border-amber-800/50 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label htmlFor="blocked-source-domains" className="block font-bold text-slate-200">Blacklist de domínios e fontes de e-mail</label>
+              <button type="button" onClick={() => setLocalSettings({ ...localSettings, blockedSourceDomains: [] })} disabled={!localSettings.blockedSourceDomains?.length} className="rounded-lg border border-rose-700/60 px-2.5 py-1 text-[11px] font-semibold text-rose-200 hover:bg-rose-950/50 disabled:cursor-not-allowed disabled:opacity-40">Limpar lista</button>
+            </div>
+            <p className="text-[11px] text-slate-400">Um domínio por linha. O app ignora páginas desses serviços como fonte e também bloqueia endereços cujo domínio corresponda à lista. Subdomínios são incluídos (ex.: <code>gist.github.com</code> é coberto por <code>github.com</code>).</p>
+            <textarea id="blocked-source-domains" rows={8} maxLength={40000} value={(localSettings.blockedSourceDomains || []).join('\n')} onChange={(event) => setLocalSettings({ ...localSettings, blockedSourceDomains: [...new Set(event.target.value.split(/[\r\n,;]+/).map((item) => item.trim().toLowerCase()).filter(Boolean))] })} placeholder={'pastebin.com\ngithub.com\nreddit.com'} className="w-full resize-y rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-blue-500 focus:outline-none" />
+            <p className="text-[11px] text-slate-500">Pré-preenchida com pastebins, repositórios de código, fóruns e diretórios públicos. Remova linhas para permitir uma fonte novamente. Salvar, importar/exportar configurações e perfis com configurações inclui esta lista.</p>
+          </div>
+
           <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2">
             <label htmlFor="email-alias-whitelist" className="block font-bold text-slate-200">Whitelist de aliases para o filtro do Overview</label>
             <p className="text-[11px] text-slate-400">Informe um alias por linha (o trecho antes do @), por exemplo <code>support</code> ou <code>support@</code>. Com “Somente whitelist” ativo no filtro de contatos, o dropdown de E-mail mostrará apenas esses aliases disponíveis.</p>
@@ -737,6 +778,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <p className="text-[11px] text-slate-500">Essa lista é salva nas configurações e incluída nos JSONs e perfis salvos com configurações.</p>
           </div>
 
+            </div>
+          </details>
+
+          <details className="group rounded-xl border border-slate-800 bg-slate-950/50">
+            <summary className="flex cursor-pointer list-none items-center justify-between rounded-xl px-4 py-3 font-bold text-slate-200 hover:bg-slate-900/70 [&::-webkit-details-marker]:hidden">
+              <span>Pesquisa e geração de materiais</span><span className="text-slate-500 transition group-open:rotate-180">⌄</span>
+            </summary>
+            <div className="space-y-4 border-t border-slate-800 p-4">
           {/* Crawler Settings */}
           {/* Max Pages */}
           <div>
@@ -923,10 +972,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </span>
             </label>
           </div>
+            </div>
+          </details>
         </div>
 
-        <section className="my-5 p-4 rounded-xl border border-blue-500/30 bg-blue-500/5 space-y-3">
-          <h3 className="text-sm font-bold text-blue-200">Backup mestre do aplicativo</h3>
+        <details className="group my-5 rounded-xl border border-blue-500/30 bg-blue-500/5">
+          <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-sm font-bold text-blue-200 [&::-webkit-details-marker]:hidden">
+            <span>Backup mestre do aplicativo</span><span className="text-slate-500 transition group-open:rotate-180">⌄</span>
+          </summary>
+          <section className="space-y-3 border-t border-blue-500/20 p-4">
           <p className="text-xs text-slate-300">Cria um ZIP completo com sessões e dados de <code>data/</code>, perfis salvos, configurações e arquivos pessoais da pasta do projeto, além dos dados locais deste navegador. Os arquivos ficam em <code>master-backups/</code> na pasta do app. O backup pode conter dados pessoais, chaves de API e o arquivo .env; mantenha-o em local seguro.</p>
           <div className="flex flex-wrap gap-2">
             <button type="button" disabled={masterBackupBusy} onClick={() => void handleCreateMasterBackup()} className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-bold text-white hover:bg-blue-500 disabled:opacity-50">{masterBackupBusy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}{masterBackupBusy ? 'Processando backup...' : 'Criar backup mestre'}</button>
@@ -935,10 +989,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           {masterBackupMessage && <p role="status" className="break-all text-xs text-emerald-300">{masterBackupMessage}</p>}
           {masterBackupError && <p role="alert" className="break-all text-xs text-rose-300">{masterBackupError}</p>}
-        </section>
+          </section>
+        </details>
 
-        <section className="my-5 p-4 rounded-xl border border-rose-500/40 bg-rose-500/5 space-y-3">
-          <h3 className="text-sm font-bold text-rose-300">Zerar dados do aplicativo</h3>
+        <details className="group my-5 rounded-xl border border-rose-500/40 bg-rose-500/5">
+          <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-3 text-sm font-bold text-rose-300 [&::-webkit-details-marker]:hidden">
+            <span>Zerar dados do aplicativo</span><span className="text-slate-500 transition group-open:rotate-180">⌄</span>
+          </summary>
+          <section className="space-y-3 border-t border-rose-500/20 p-4">
           <p className="text-xs text-slate-300">Apaga permanentemente todo o conteúdo de data/, incluindo sessões, contatos, materiais gerados, vagas e histórico do CRM. Pesquisas em andamento serão interrompidas. Arquivos fora dessa pasta serão preservados.</p>
           <button type="button" disabled={isResetting} onClick={handleResetData}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white disabled:opacity-50">
@@ -946,21 +1004,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {isResetting ? 'Limpando dados...' : 'Apagar todos os dados (reset)'}
           </button>
           {resetError && <p role="alert" className="text-xs text-rose-300">{resetError}</p>}
-        </section>
+          </section>
+        </details>
 
-        <div className="flex items-center justify-end gap-2 pt-4 border-t border-slate-800 sticky bottom-0 bg-slate-900">
+        <div className="flex items-center justify-between gap-2 pt-4 border-t border-slate-800 sticky bottom-0 bg-slate-900">
           <button
             type="button"
             onClick={onClose}
             className="px-4 py-2 text-xs font-semibold text-slate-400 hover:text-white transition"
           >
-            Cancelar
+            Voltar para Acompanhamento & CRM
           </button>
           <button
             type="button"
             onClick={() => {
               void onSave(localSettings, scopeId);
-              onClose();
             }}
             className="px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-500 rounded-lg transition shadow-md shadow-blue-500/25"
           >

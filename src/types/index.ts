@@ -55,8 +55,10 @@ export interface CandidateProfile {
   // Bilingual CVs & raw contents
   cvPtFilename?: string;
   cvPtRawText?: string;
+  cvPtPdfId?: string;
   cvEnFilename?: string;
   cvEnRawText?: string;
+  cvEnPdfId?: string;
 }
 
 export interface Vacancy {
@@ -147,6 +149,8 @@ export type OutreachStatus =
   | 'discarded';
 
 export interface TrackedContactRecord {
+  /** Explicitly supplied by the user; unlike crawled contacts, it has no published-source proof. */
+  entryType?: 'manual';
   sourceUrl?: string;
   evidenceSnippet?: string;
   retrievalProvider?: string;
@@ -169,6 +173,9 @@ export interface TrackedContactRecord {
   discardReason?: string;
   materials?: GeneratedMaterials;
   updatedAt: string;
+  emailSentAt?: string;
+  emailSendStatus?: 'sent' | 'failed';
+  emailSendError?: string;
 }
 
 export interface RecruitmentContact {
@@ -204,6 +211,9 @@ export interface RecruitmentContact {
   interviewAt?: string;
   notes?: string;
   discardReason?: string;
+  emailSentAt?: string;
+  emailSendStatus?: 'sent' | 'failed';
+  emailSendError?: string;
 }
 
 export interface CompanyItem {
@@ -227,6 +237,8 @@ export interface JobSettings {
   maxConcurrentSections?: number;
   lowResourceMode?: boolean;
   emailBlacklist?: string[];
+  /** Email or source website domains whose published addresses must not be collected. */
+  blockedSourceDomains?: string[];
   emailAliasWhitelist?: string[];
   navigationLayout?: 'top' | 'sidebar';
   theme?: 'dark' | 'light';

@@ -3,6 +3,7 @@ import type { IntegrationContext } from './integrations.js';
 import { createIntegrationContext } from './integrations.js';
 import type { JobSettings } from '../src/types/index.js';
 import { verifyEmailSources, attestContact } from './emailVerification.js';
+import { isBlockedSourceDomain } from '../src/utils/blockedSourceDomains.js';
 import * as cheerio from 'cheerio';
 import { RecruitmentContact, ContactClassification, Vacancy } from '../src/types/index.js';
 import { reconcileVacancies } from './vacancyManager.js';
@@ -672,6 +673,12 @@ export async function crawlCompany(
       throw new UserCancelledError();
     }
 
+    if (isBlockedSourceDomain(normalized, settings)) {
+      const reason = `Fonte ignorada pela blacklist de domínios: ${new URL(normalized).hostname}`;
+      onLog?.('warn', `${companyName}: ${reason}`);
+      return { normalizedUrl: normalized, companyName, companyAbout: '', visitedPages, vacanciesFound: [], contacts: [], status: 'Bloqueado', error: reason };
+    }
+
     // 1. Visit homepage
     const homeRes = await fetchVerifiedPage(normalized, timeoutMs, cancelSignal, settings, context);
     visitedPages.push(normalized);
@@ -710,7 +717,9 @@ export async function crawlCompany(
     }
 
     // Queue priority links
-    const queue = [...new Set([...careersLinks, ...otherLinks, ...suggestedPages])].slice(0, Math.max(0, maxPages - 1));
+    const queue = [...new Set([...careersLinks, ...otherLinks, ...suggestedPages])]
+      .filter((url) => !isBlockedSourceDomain(url, settings))
+      .slice(0, Math.max(0, maxPages - 1));
     const legalCandidates = new Set(discoverLegalLinks($home, homeRes.finalUrl, normalized));
     let legalFallback = false;
     let legalVisited = 0;
@@ -740,6 +749,7 @@ export async function crawlCompany(
       try {
         const pageRes = await fetchVerifiedPage(pageUrl, timeoutMs, cancelSignal, settings, context);
         visitedPages.push(pageUrl);
+        if (isBlockedSourceDomain(pageRes.finalUrl, settings)) continue;
 
         if (pageRes.status >= 200 && pageRes.status < 400) {
           const $page = cheerio.load(pageRes.html);

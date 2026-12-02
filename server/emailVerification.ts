@@ -6,6 +6,7 @@ import * as cheerio from 'cheerio';
 import { extractEmailsFromHtml } from './extractor.js';
 import type { SessionState } from '../src/types/index.js';
 import { isEmailBlacklisted } from '../src/utils/emailBlacklist.js';
+import { isBlockedEmailSource, isBlockedSourceDomain } from '../src/utils/blockedSourceDomains.js';
 
 // Process-local proofs cannot be manufactured by JSON imports or model output.
 const proofs = new WeakMap<object, string>();
@@ -36,6 +37,7 @@ export async function verifyEmailSources(companyUrl: string, pages: string[], ti
   let failed = false;
   const root = safeUrl(companyUrl);
   if (!root) return { matches, acceptedUrls, failed: true };
+  if (isBlockedSourceDomain(root, settings)) return { matches, acceptedUrls, failed: false };
   if (!pages.length) return { matches, acceptedUrls, failed };
   const accessed = new Map<string, Awaited<ReturnType<typeof fetchVerifiedPage>>>();
   const load = async (url: string) => {
@@ -51,22 +53,25 @@ export async function verifyEmailSources(companyUrl: string, pages: string[], ti
     if (!official(home.finalUrl, root)) return { matches, acceptedUrls, failed: true };
     const linked = new Set(links(home.html, home.finalUrl));
     // Inspect official contact/career pages for exact links to outside sources (ATS etc.).
-    for (const u of [...linked].filter(u => official(u, root) && /career|job|contact|contato|trabalhe|vagas/i.test(u)).slice(0, 5)) {
+    for (const u of [...linked].filter(u => !isBlockedSourceDomain(u, settings) && official(u, root) && /career|job|contact|contato|trabalhe|vagas/i.test(u)).slice(0, 5)) {
       try { const r = await load(u); if (official(r.finalUrl, root)) links(r.html, r.finalUrl).forEach(l => linked.add(l)); }
       catch { failed = true; }
     }
     for (const value of [...new Set(pages)].slice(0, 8)) {
       const u = safeUrl(value, root);
       if (!u) continue;
+      if (isBlockedSourceDomain(u, settings)) continue;
       // Outside sources must be linked by an accessed official page, at this exact URL.
       if (!official(u, root) && !linked.has(u)) continue;
       try {
         const r = await load(u);
         const final = safeUrl(r.finalUrl)!;
+        if (isBlockedSourceDomain(final, settings)) continue;
         if (!official(final, root) && !linked.has(final)) { failed = true; continue; }
         acceptedUrls.push(u, final);
         matches.push(...extractEmailsFromHtml(r.html, final)
           .filter((match) => !isEmailBlacklisted(match.email, settings))
+          .filter((match) => !isBlockedEmailSource(match.email, final, settings))
           .map(m => ({ ...m, retrievalProvider: r.retrievalProvider })));
       } catch (e) { if (signal?.aborted) throw e; failed = true; }
     }

@@ -87,8 +87,10 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ profile, onChange 
         parsedFromCv: true,
         cvPtFilename: parsed.cvPtFilename,
         cvPtRawText: parsed.cvPtRawText,
+        cvPtPdfId: parsed.cvPtPdfId,
         cvEnFilename: parsed.cvEnFilename,
         cvEnRawText: parsed.cvEnRawText,
+        cvEnPdfId: parsed.cvEnPdfId,
       };
 
       onChange(validatedProfile);
@@ -181,6 +183,7 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ profile, onChange 
             summary: extracted.summary || profile.summary,
             cvPtFilename: file.name,
             cvPtRawText: data.rawText || '',
+            ...(data.resumePdfId ? { cvPtPdfId: data.resumePdfId } : { cvPtPdfId: undefined }),
             materialLanguage: profile.materialLanguage || 'both',
             parsedFromCv: true,
           });
@@ -201,6 +204,7 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ profile, onChange 
             languages: profile.languages.length > 0 ? profile.languages : extracted.languages,
             cvEnFilename: file.name,
             cvEnRawText: data.rawText || '',
+            ...(data.resumePdfId ? { cvEnPdfId: data.resumePdfId } : { cvEnPdfId: undefined }),
             materialLanguage: 'both',
             parsedFromCv: true,
           });
@@ -477,7 +481,7 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ profile, onChange 
                       <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                       <span>{profile.cvPtFilename}</span>
                     </div>
-                    <p className="text-[10px] text-slate-400 mt-1">Carregado e estruturado ✓</p>
+                    <p className="text-[10px] text-slate-400 mt-1">Carregado e estruturado ✓{profile.cvPtPdfId ? ' · PDF pronto para anexar' : ''}</p>
                   </div>
                 ) : (
                   <div className="py-3">
@@ -531,7 +535,7 @@ export const ProfileEditor: React.FC<ProfileEditorProps> = ({ profile, onChange 
                       <CheckCircle2 className="w-4 h-4 text-indigo-400" />
                       <span>{profile.cvEnFilename}</span>
                     </div>
-                    <p className="text-[10px] text-slate-400 mt-1">Loaded and structured ✓</p>
+                    <p className="text-[10px] text-slate-400 mt-1">Loaded and structured ✓{profile.cvEnPdfId ? ' · PDF ready to attach' : ''}</p>
                   </div>
                 ) : (
                   <div className="py-3">

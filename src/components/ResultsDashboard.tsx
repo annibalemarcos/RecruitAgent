@@ -48,6 +48,7 @@ import {
   X,
   Clock,
   Send,
+  FilePlus2,
   AlertCircle,
   Trash2,
   CheckSquare,
@@ -55,53 +56,18 @@ import {
   Archive,
   Loader2,
 } from 'lucide-react';
-import { OutreachStatus } from '../types/index.js';
+import { OutreachStatus, TrackedContactRecord } from '../types/index.js';
 import { onMiddleClickHandler } from '../utils/openLink.js';
 import { exportMaterialsAsTxt, exportMaterialsAsZip } from '../utils/exportMaterials.js';
+import { sharesOrganizationDomain } from '../utils/domainMatching.js';
+import { GmailConnectionPanel } from './GmailConnectionPanel.js';
+import { GmailSendModal, GmailSendItem } from './GmailSendModal.js';
 
 interface ResultsDashboardProps {
   session: SessionState;
   onOpenMaterialModal?: (contact: RecruitmentContact, company: CompanyItem) => void;
   onNavigateToTracking?: () => void;
-  onNavigateToExport?: () => void;
 }
-
-// Se você usa várias contas Google no navegador, coloque aqui o e-mail que deve enviar
-// (ex.: 'seuemail@gmail.com'). Vazio = conta padrão do navegador.
-const GMAIL_ACCOUNT = '';
-
-/**
- * Monta o link de composição do Gmail já preenchido (destinatário, assunto e corpo).
- * Não envia nada: abre o rascunho e você clica em "Enviar" manualmente.
- */
-const buildGmailComposeUrl = (to: string, subject: string, body: string): string => {
-  const params = new URLSearchParams({
-    view: 'cm',
-    fs: '1',
-    to,
-    su: subject,
-    body,
-  });
-  if (GMAIL_ACCOUNT) params.set('authuser', GMAIL_ACCOUNT);
-  // URLSearchParams usa "+" para espaço; o Gmail espera %20
-  return `https://mail.google.com/mail/?${params.toString().replace(/\+/g, '%20')}`;
-};
-
-/**
- * Abre o rascunho do Gmail em nova aba. Retorna false se o navegador bloqueou o pop-up.
- * Obs.: não usa "noopener" de propósito, pois com ele window.open sempre retorna null
- * e não dá para saber se a aba abriu ou foi bloqueada.
- */
-const openGmailCompose = (to: string, subject: string, body: string): boolean => {
-  const w = window.open(buildGmailComposeUrl(to, subject, body), '_blank');
-  if (!w) return false;
-  try {
-    w.opener = null;
-  } catch {
-    /* ignore */
-  }
-  return true;
-};
 
 type MaterialItem = { company: CompanyItem; contact: RecruitmentContact };
 
@@ -146,7 +112,6 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
   session,
   onOpenMaterialModal,
   onNavigateToTracking,
-  onNavigateToExport,
 }) => {
   const companies = session.companies;
 
@@ -159,13 +124,20 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
     setLangPreference(defaultViewLanguage);
   }, [defaultViewLanguage]);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [gmailIsConnected, setGmailIsConnected] = useState(false);
+  const [gmailSendQueue, setGmailSendQueue] = useState<GmailSendItem[] | null>(null);
+  const [gmailDrafting, setGmailDrafting] = useState(false);
+  const [gmailSendResults, setGmailSendResults] = useState<Record<string, { status: 'sent' | 'failed'; message: string; sentAt?: string }>>({});
+  const [gmailResumeOptions, setGmailResumeOptions] = useState<{ slot: string; language: 'pt' | 'en'; configured: boolean; filename: string }[]>([]);
+  const [gmailResumeDefaults, setGmailResumeDefaults] = useState<{ pt?: string; en?: string }>({});
+  const [gmailResumeChoice, setGmailResumeChoice] = useState('');
+  useEffect(() => { void fetch('/api/gmail/resumes').then((response) => response.json()).then((data) => { setGmailResumeOptions(data.resumes || []); setGmailResumeDefaults(data.defaults || {}); }).catch(() => undefined); }, []);
   const [showCharts, setShowCharts] = useState<boolean>(true);
   const [activeTabPerCard, setActiveTabPerCard] = useState<Record<string, 'cold' | 'short' | 'cover' | 'all'>>({});
   const [filterCompany, setFilterCompany] = useState<string>('all');
   // Filtro por prefixo do e-mail (parte antes do @) e por vaga
   const [filterEmailPrefix, setFilterEmailPrefix] = useState<string>('all');
   const [filterJob, setFilterJob] = useState<string>('all'); // 'all' | 'spontaneous' | `${companyId}::${titulo}`
-  const [profilesMenuOpen, setProfilesMenuOpen] = useState<boolean>(false);
   const [filterOutreachStatus, setFilterOutreachStatus] = useState<
     'all' | 'pending' | 'contacted' | 'discarded'
   >('all');
@@ -183,6 +155,23 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
   const [statusOverrides, setStatusOverrides] = useState<
     Record<string, { status: OutreachStatus; contactedAt?: string; discardedAt?: string; discardReason?: string }>
   >({});
+  const [crossProfileTracking, setCrossProfileTracking] = useState<TrackedContactRecord[]>([]);
+  const [trackingSectionNames, setTrackingSectionNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let cancelled = false;
+    Promise.all([fetch('/api/tracking'), fetch('/api/sessions')])
+      .then(async ([trackingRes, sessionsRes]) => {
+        const [trackingData, sessionsData] = await Promise.all([
+          trackingRes.ok ? trackingRes.json() : { contacts: [] },
+          sessionsRes.ok ? sessionsRes.json() : { sessions: [] },
+        ]);
+        if (cancelled) return;
+        setCrossProfileTracking(trackingData.contacts || []);
+        setTrackingSectionNames(Object.fromEntries((sessionsData.sessions || []).map((item: SessionState) => [item.sessionId, item.name || item.profile?.name || 'Seção sem nome'])));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
   const [notificationToast, setNotificationToast] = useState<{
     type: 'success' | 'info' | 'warn';
     message: string;
@@ -216,19 +205,29 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
     }));
   };
 
-  // Expandir/Recolher Todos agora abrem e fecham EMPRESAS (padrao: recolhido)
+  // Abre ou fecha todas as empresas e os respectivos contatos.
   const expandAllCards = () => {
     const updated: Record<string, boolean> = {};
+    const contacts: Record<string, boolean> = {};
+    const lowContacts: Record<string, boolean> = {};
     companyGroups.forEach((g) => {
       updated[g.company.id] = true;
+      g.contacts.forEach(({ contact }) => { contacts[contact.id] = true; });
+      g.low.forEach(({ contact }) => { lowContacts[contact.id] = true; });
     });
     setOpenCompanyIds(updated);
+    setOpenCardIds(contacts);
+    setFullCardIds(lowContacts);
+    setShowLowRelevance(true);
+    setLowOpenByCompany(Object.fromEntries(companyGroups.map((group) => [group.company.id, true])));
   };
 
   const collapseAllCards = () => {
     setOpenCompanyIds({});
     setOpenCardIds({});
     setFullCardIds({});
+    setLowOpenByCompany({});
+    setShowLowRelevance(false);
   };
 
   const handleMarkContacted = async (c: RecruitmentContact, comp: CompanyItem) => {
@@ -365,11 +364,83 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
     }, 2500);
   };
 
-  // Abre um rascunho do Gmail para cada contato selecionado (você revisa e envia manualmente)
-  const BULK_GMAIL_CONFIRM_THRESHOLD = 8;
-  const handleBulkOpenGmail = () => {
+  const resumeForLanguage = (lang: 'pt' | 'en') => lang === 'pt'
+    ? session.profile.cvPtPdfId || session.profile.cvEnPdfId
+    : session.profile.cvEnPdfId || session.profile.cvPtPdfId;
+
+  const createSendItem = (contact: RecruitmentContact, lang: 'pt' | 'en'): GmailSendItem => {
+    const company = session.companies.find((item) => item.id === contact.companyId);
+    const material = getMaterialForLang(contact, lang);
+    const selectedSlot = gmailResumeChoice.startsWith(`${lang}-`) ? gmailResumeChoice : gmailResumeDefaults[lang];
+    const resume = gmailResumeOptions.find((item) => item.slot === selectedSlot && item.configured);
+    const profileFilename = lang === 'pt' ? session.profile.cvPtFilename || session.profile.cvEnFilename : session.profile.cvEnFilename || session.profile.cvPtFilename;
+    const resumeLabel = resume?.filename || profileFilename || `Currículo padrão ${lang.toUpperCase()}`;
+    return {
+      key: contact.id,
+      to: contact.email,
+      subject: material.subject,
+      language: lang,
+      resumeLabel,
+      payload: {
+        to: contact.email,
+        subject: material.subject,
+        body: material.coldEmail,
+        language: lang,
+        resumeSlot: gmailResumeChoice.startsWith(`${lang}-`) ? gmailResumeChoice : undefined,
+        resumePdfId: resumeForLanguage(lang),
+        filename: profileFilename,
+        sessionId: session.sessionId,
+        contactId: contact.id,
+        companyName: company?.name,
+      },
+    };
+  };
+
+  const prepareSingleSend = (contact: RecruitmentContact, lang: 'pt' | 'en') => {
+    if (!gmailIsConnected) { alert('Conecte o Gmail nesta página antes de enviar.'); return; }
+    if (contact.emailSendStatus === 'sent' || gmailSendResults[contact.id]?.status === 'sent') { alert('Este contato já tem um email enviado registrado.'); return; }
+    setGmailSendQueue([createSendItem(contact, lang)]);
+  };
+
+  const createGmailDraftForContact = async (contact: RecruitmentContact, lang: 'pt' | 'en') => {
+    if (!gmailIsConnected) { alert('Conecte o Gmail nesta página antes de criar rascunhos.'); return; }
+    setGmailDrafting(true);
+    try {
+      const item = createSendItem(contact, lang);
+      const response = await fetch('/api/gmail/drafts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(item.payload) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Falha ao criar rascunho.');
+      setNotificationToast({ type: 'success', message: `Rascunho ${lang.toUpperCase()} criado para ${contact.email}.` });
+    } catch (error) { alert(error instanceof Error ? error.message : 'Não foi possível criar o rascunho.'); }
+    finally { setGmailDrafting(false); }
+  };
+
+  const handleBulkCreateGmailDrafts = async () => {
+    if (!gmailIsConnected) { alert('Conecte o Gmail nesta página antes de criar rascunhos.'); return; }
+    const langs: ('pt' | 'en')[] = langPreference === 'both' ? ['en', 'pt'] : [langPreference];
+    const items = generatedItems.filter(({ contact }) => {
+      const status = statusOverrides[contact.id]?.status ?? contact.outreachStatus ?? 'pending';
+      return selectedContactIds.has(contact.id) && contact.materials && contact.email && status === 'pending';
+    }).flatMap(({ contact }) => langs.map((lang) => createSendItem(contact, lang)));
+    if (!items.length) { alert('Nenhum contato selecionado e pendente está pronto para criar rascunho.'); return; }
+    setGmailDrafting(true);
+    let created = 0;
+    const failures: string[] = [];
+    for (const item of items) {
+      try {
+        const response = await fetch('/api/gmail/drafts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(item.payload) });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Falha ao criar rascunho.');
+        created++;
+      } catch (error) { failures.push(`${item.to}: ${error instanceof Error ? error.message : 'Falha ao criar rascunho.'}`); }
+    }
+    setGmailDrafting(false);
+    alert(`Rascunhos criados: ${created} de ${items.length}.${failures.length ? `\n\nFalhas:\n${failures.join('\n')}` : ''}`);
+  };
+
+  const handleBulkOpenGmail = async () => {
     if (langPreference === 'both') {
-      alert('Escolha PT ou EN no seletor de idioma antes de abrir em massa (o modo "Ambos" não define qual idioma usar).');
+      alert('Escolha PT ou EN no seletor antes do envio em massa.');
       return;
     }
     const lang = langPreference;
@@ -380,34 +451,22 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
       if (!selectedContactIds.has(contact.id)) continue;
       const status = statusOverrides[contact.id]?.status ?? contact.outreachStatus ?? 'pending';
       // Ignora quem já foi contactado/descartado etc. para não mandar e-mail duplicado
-      if (!contact.materials || !contact.email || status !== 'pending') {
+      if (!contact.materials || !contact.email || status !== 'pending' || contact.emailSendStatus === 'sent' || gmailSendResults[contact.id]?.status === 'sent') {
         skipped++;
       } else {
         ready.push(item);
       }
     }
     if (ready.length === 0) {
-      alert('Nenhum dos selecionados está pendente com e-mail válido (já contactados/descartados são ignorados).');
+      alert('Nenhum selecionado pendente com email válido está pronto para envio. Contatos já contatados, enviados ou descartados são ignorados.');
       return;
     }
-    if (skipped > 0 || ready.length > BULK_GMAIL_CONFIRM_THRESHOLD) {
-      const note = skipped > 0 ? `\n(${skipped} ignorado(s): já contactados/descartados ou sem e-mail)` : '';
-      if (!window.confirm(`Abrir ${ready.length} abas do Gmail (${lang.toUpperCase()})?${note}`)) return;
+    if (!gmailIsConnected) {
+      alert('Conecte o Gmail nesta página antes de enviar.');
+      return;
     }
-    let opened = 0;
-    let blocked = 0;
-    for (const { contact } of ready) {
-      const m = getMaterialForLang(contact, lang);
-      if (openGmailCompose(contact.email, m.subject, m.coldEmail)) opened++;
-      else blocked++;
-    }
-    if (blocked > 0) {
-      alert(
-        `${opened} aba(s) abriram e ${blocked} foram bloqueadas pelo navegador.\n` +
-          'Permita pop-ups para este site (ícone na barra de endereço) e clique de novo. ' +
-          'Feche antes os rascunhos que já abriram para não duplicar.'
-      );
-    }
+    if (skipped) setNotificationToast({ type: 'warn', message: `${skipped} selecionado(s) foram ignorados: sem material pronto, já enviados ou fora do status pendente.` });
+    setGmailSendQueue(ready.map(({ contact }) => createSendItem(contact, lang)));
   };
 
   // Bulk Discard all selected contacts with 1 click
@@ -712,6 +771,12 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
         return st === 'contacted' || st === 'interview' || st === 'offer';
       })
       .map(({ contact }) => contact.email);
+
+  const getCrossProfileDomainHistory = (contact: RecruitmentContact, company: CompanyItem) => crossProfileTracking.filter((tracked) => {
+    if (tracked.id === contact.id) return false;
+    if (!sharesOrganizationDomain(contact.email, company.normalizedUrl, tracked.email, tracked.site)) return false;
+    return ['contacted', 'interview', 'offer', 'rejected', 'discarded'].includes(tracked.status);
+  });
 
   const companyGroups: CompanyGroup[] = useMemo(() => {
     // estatisticas da empresa consideram TODOS os contatos com material (nao so os filtrados)
@@ -1137,12 +1202,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
     ].join('\r\n');
   };
 
-  const handleOpenGmail = (c: RecruitmentContact, lang: 'pt' | 'en') => {
-    const m = getMaterialForLang(c, lang);
-    if (!openGmailCompose(c.email, m.subject, m.coldEmail)) {
-      alert('O navegador bloqueou a nova aba. Permita pop-ups para este site e tente de novo.');
-    }
-  };
+  const handleOpenGmail = (c: RecruitmentContact, lang: 'pt' | 'en') => prepareSingleSend(c, lang);
 
   const renderContactCard = ({ company, contact }: MaterialItem, index: number) => {
             const cardId = contact.id;
@@ -1192,7 +1252,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
             return (
               <div
                 key={cardId}
-                className={`bg-slate-950/80 rounded-2xl border transition-all duration-200 shadow-md ${
+                className={`w-full min-w-0 bg-slate-950/80 rounded-2xl border transition-all duration-200 shadow-md ${
                   currentStatus === 'contacted'
                     ? 'border-emerald-500/80 bg-emerald-950/20 shadow-emerald-950/30'
                     : currentStatus === 'discarded'
@@ -1209,9 +1269,9 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
                   onClick={() => toggleCard(cardId, index)}
                   data-url={company.normalizedUrl || company.rawUrl}
                   {...onMiddleClickHandler(company.normalizedUrl || company.rawUrl)}
-                  className="cursor-pointer select-none flex flex-col lg:flex-row lg:items-center justify-between gap-3 group"
+                  className="cursor-pointer select-none flex min-w-0 flex-col xl:flex-row xl:items-start justify-between gap-3 group"
                 >
-                  <div className="space-y-1.5 flex-1 pr-2">
+                  <div className="min-w-0 space-y-1.5 flex-1 xl:pr-2">
                     <div className="flex flex-wrap items-center gap-2">
                       {/* Batch selection checkbox */}
                       <button
@@ -1305,6 +1365,14 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
                           </span>
                         );
                       })()}
+                      {(() => {
+                        const matches = getCrossProfileDomainHistory(contact, company);
+                        if (!matches.length) return null;
+                        const first = matches[0];
+                        const section = trackingSectionNames[first.sessionId || ''] || 'outro perfil';
+                        const statusLabel = first.status === 'discarded' ? 'descartado' : first.status === 'rejected' ? 'rejeitado' : first.status === 'interview' ? 'entrevista' : first.status === 'offer' ? 'oferta' : 'contactado';
+                        return <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2.5 py-0.5 text-[10px] font-bold text-amber-200" title={matches.map((item) => `${item.email} (${item.status})`).join(', ')}><AlertCircle className="h-3 w-3 text-amber-400" />Aviso de dominio: ja {statusLabel} ({first.email} - {section}){matches.length > 1 ? ` +${matches.length - 1}` : ''}</span>;
+                      })()}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
@@ -1315,7 +1383,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
                         onClick={(e) => e.stopPropagation()}
                         data-url={`mailto:${contact.email}`}
                         {...onMiddleClickHandler(`mailto:${contact.email}`)}
-                        className="font-mono text-cyan-300 hover:text-cyan-200 flex items-center gap-1 font-semibold"
+                        className="min-w-0 max-w-full break-all font-mono text-cyan-300 hover:text-cyan-200 flex items-center gap-1 font-semibold"
                         title="Clique ou botão do meio para abrir e-mail"
                       >
                         <Mail className="w-3.5 h-3.5 text-cyan-400" />
@@ -1357,6 +1425,10 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
                       <span className="text-[11px] text-slate-500">
                         {contact.classification}
                       </span>
+                      {(gmailSendResults[cardId] || contact.emailSendStatus) && (() => {
+                        const sent = gmailSendResults[cardId]?.status === 'sent' || contact.emailSendStatus === 'sent';
+                        return <span title={gmailSendResults[cardId]?.message || contact.emailSendError || ''} className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${sent ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200' : 'border-rose-500/40 bg-rose-500/10 text-rose-200'}`}><Send className="h-3 w-3" />{sent ? 'Email enviado' : 'Falha no envio'}</span>;
+                      })()}
                     </div>
 
                     {/* Collapsed Preview Hint */}
@@ -1379,7 +1451,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
 
                   {/* Top card actions & Accordion Button */}
                   <div
-                    className="flex flex-wrap items-center gap-2 self-start lg:self-auto shrink-0"
+                    className="flex w-full min-w-0 flex-wrap items-center gap-2 self-stretch xl:w-auto xl:max-w-[58%] xl:self-start xl:shrink-0"
                     onClick={(e) => e.stopPropagation()}
                   >
                     {/* Outreach Status Actions (Contactado / Descartar) */}
@@ -1441,26 +1513,25 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
                       </div>
                     )}
 
-                    {/* Abrir rascunho no Gmail (você revisa e envia manualmente) */}
+                    {/* Enviar diretamente pelo Gmail após revisão e confirmação */}
                     {(isBoth ? (['pt', 'en'] as const) : ([activeLang] as const)).map((lang) => {
-                      const m = lang === 'pt' ? matPt : matEn;
                       return (
                         <button
                           key={`gmail_${cardId}_${lang}`}
                           type="button"
+                          disabled={gmailSendQueue !== null || contact.emailSendStatus === 'sent' || gmailSendResults[cardId]?.status === 'sent'}
                           onClick={() => {
-                            if (!openGmailCompose(contact.email, m.subject, m.coldEmail)) {
-                              alert('O navegador bloqueou a nova aba. Permita pop-ups para este site e tente de novo.');
-                            }
+                            handleOpenGmail(contact, lang);
                           }}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30 transition cursor-pointer"
-                          title={`Abrir rascunho no Gmail com destinatário, assunto e Cold Email (${lang.toUpperCase()}) preenchidos. Você revisa e clica em Enviar.`}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30 transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                          title={`Revisar e enviar este email em ${lang.toUpperCase()} pelo Gmail.`}
                         >
                           <Send className="w-3.5 h-3.5 text-red-400" />
-                          <span className="hidden sm:inline">Gmail{isBoth ? ` (${lang.toUpperCase()})` : ''}</span>
+                          <span className="hidden sm:inline">{contact.emailSendStatus === 'sent' || gmailSendResults[cardId]?.status === 'sent' ? 'Enviado' : `Enviar${isBoth ? ` (${lang.toUpperCase()})` : ''}`}</span>
                         </button>
                       );
                     })}
+                    {(isBoth ? (['pt', 'en'] as const) : ([activeLang] as const)).map((lang) => <button key={`draft_${cardId}_${lang}`} type="button" disabled={gmailDrafting || gmailSendQueue !== null} onClick={() => void createGmailDraftForContact(contact, lang)} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600/15 text-blue-200 border border-blue-500/30 hover:bg-blue-600/25 disabled:cursor-not-allowed disabled:opacity-40" title={`Criar rascunho ${lang.toUpperCase()} com PDF anexado`}><FilePlus2 className="h-3.5 w-3.5" /><span className="hidden sm:inline">Rascunho{isBoth ? ` ${lang.toUpperCase()}` : ''}</span></button>)}
 
                     {/* Copy full bundle */}
                     <button
@@ -1945,7 +2016,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
     return (
       <div
         key={contact.id}
-        className={`flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${
+        className={`flex w-full min-w-0 flex-wrap items-center gap-2 px-3 py-1.5 rounded-lg border text-xs ${
           status === 'contacted'
             ? 'border-emerald-700/50 bg-emerald-950/20'
             : status === 'discarded'
@@ -1972,7 +2043,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
           rel="noopener noreferrer"
           data-url={`mailto:${contact.email}`}
           {...onMiddleClickHandler(`mailto:${contact.email}`)}
-          className="font-mono font-semibold text-cyan-300 hover:text-cyan-200 truncate max-w-[18rem]"
+          className="min-w-0 max-w-full break-all font-mono font-semibold text-cyan-300 hover:text-cyan-200 sm:truncate sm:max-w-[18rem]"
           title={contact.email}
         >
           {contact.email}
@@ -1988,8 +2059,9 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
 
         {status === 'contacted' && <span className="text-[10px] font-bold text-emerald-400">Contactado</span>}
         {status === 'discarded' && <span className="text-[10px] font-bold text-rose-400">Descartado</span>}
+        {(gmailSendResults[contact.id] || contact.emailSendStatus) && <span title={gmailSendResults[contact.id]?.message || contact.emailSendError || ''} className={`text-[10px] font-bold ${gmailSendResults[contact.id]?.status === 'sent' || contact.emailSendStatus === 'sent' ? 'text-emerald-300' : 'text-rose-300'}`}>{gmailSendResults[contact.id]?.status === 'sent' || contact.emailSendStatus === 'sent' ? 'Email enviado' : 'Falha no envio'}</span>}
 
-        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+        <div className="ml-auto flex w-full max-w-full flex-wrap items-center justify-start gap-1.5 sm:w-auto sm:justify-end">
           <button
             type="button"
             onClick={() => handleCopy(`recipient_${contact.id}`, contact.email)}
@@ -2003,13 +2075,15 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
             <button
               key={`${contact.id}_gm_${lang}`}
               type="button"
+              disabled={gmailSendQueue !== null || contact.emailSendStatus === 'sent' || gmailSendResults[contact.id]?.status === 'sent'}
               onClick={() => handleOpenGmail(contact, lang)}
-              className="px-2 py-1 rounded text-[11px] font-semibold text-red-300 bg-red-600/20 border border-red-500/30 hover:bg-red-600/30 cursor-pointer"
-              title={`Abrir rascunho no Gmail (${lang.toUpperCase()})`}
+              className="px-2 py-1 rounded text-[11px] font-semibold text-red-300 bg-red-600/20 border border-red-500/30 hover:bg-red-600/30 cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+              title={`Revisar e enviar email (${lang.toUpperCase()})`}
             >
-              Gmail{isBoth ? ` ${lang.toUpperCase()}` : ''}
+              {contact.emailSendStatus === 'sent' || gmailSendResults[contact.id]?.status === 'sent' ? 'Enviado' : `Enviar${isBoth ? ` ${lang.toUpperCase()}` : ''}`}
             </button>
           ))}
+          {langs.map((lang) => <button key={`${contact.id}_draft_${lang}`} type="button" disabled={gmailDrafting || gmailSendQueue !== null} onClick={() => void createGmailDraftForContact(contact, lang)} className="px-2 py-1 rounded text-[11px] font-semibold text-blue-200 bg-blue-600/15 border border-blue-500/30 hover:bg-blue-600/25 disabled:cursor-not-allowed disabled:opacity-40" title={`Criar rascunho (${lang.toUpperCase()}) com PDF anexado`}>Rascunho{isBoth ? ` ${lang.toUpperCase()}` : ''}</button>)}
 
           {status === 'pending' && (
             <>
@@ -2174,10 +2248,10 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
 
           {/* Melhor contato + acoes principais */}
           <div
-            className="flex flex-col lg:flex-row lg:items-center justify-between gap-2 pt-1"
+            className="flex min-w-0 flex-col xl:flex-row xl:items-center justify-between gap-2 pt-1"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex flex-wrap items-center gap-2 text-xs min-w-0">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
               <span className="text-slate-500 shrink-0">Melhor contato:</span>
               <a
                 href={`mailto:${best.contact.email}`}
@@ -2185,7 +2259,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
                 rel="noopener noreferrer"
                 data-url={`mailto:${best.contact.email}`}
                 {...onMiddleClickHandler(`mailto:${best.contact.email}`)}
-                className="font-mono font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1 truncate"
+                className="min-w-0 max-w-full break-all font-mono font-semibold text-cyan-300 hover:text-cyan-200 flex items-center gap-1"
               >
                 <Mail className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
                 {best.contact.email}
@@ -2212,19 +2286,21 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5 xl:w-auto xl:max-w-[58%] xl:shrink-0">
               {(isBoth ? (['pt', 'en'] as const) : ([activeLang] as const)).map((lang) => (
                 <button
                   key={`${company.id}_gm_${lang}`}
                   type="button"
+                  disabled={gmailSendQueue !== null || best.contact.emailSendStatus === 'sent' || gmailSendResults[best.contact.id]?.status === 'sent'}
                   onClick={() => handleOpenGmail(best.contact, lang)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30 transition cursor-pointer"
-                  title={`Abrir rascunho no Gmail para ${best.contact.email} (${lang.toUpperCase()}). Você revisa e clica em Enviar.`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-red-600/20 text-red-300 border border-red-500/30 hover:bg-red-600/30 transition cursor-pointer disabled:cursor-not-allowed disabled:opacity-40"
+                  title={`Revisar e enviar email para ${best.contact.email} (${lang.toUpperCase()}).`}
                 >
                   <Send className="w-3.5 h-3.5 text-red-400" />
-                  <span>Gmail{isBoth ? ` (${lang.toUpperCase()})` : ''}</span>
+                  <span>{best.contact.emailSendStatus === 'sent' || gmailSendResults[best.contact.id]?.status === 'sent' ? 'Enviado' : `Enviar${isBoth ? ` (${lang.toUpperCase()})` : ''}`}</span>
                 </button>
               ))}
+              {(isBoth ? (['pt', 'en'] as const) : ([activeLang] as const)).map((lang) => <button key={`${company.id}_draft_${lang}`} type="button" disabled={gmailDrafting || gmailSendQueue !== null} onClick={() => void createGmailDraftForContact(best.contact, lang)} className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-600/15 text-blue-200 border border-blue-500/30 hover:bg-blue-600/25 disabled:cursor-not-allowed disabled:opacity-40" title={`Criar rascunho para ${best.contact.email} (${lang.toUpperCase()})`}><FilePlus2 className="w-3.5 h-3.5" /><span>Rascunho{isBoth ? ` ${lang.toUpperCase()}` : ''}</span></button>)}
 
               <button
                 type="button"
@@ -2336,6 +2412,7 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
 
   return (
     <div className="space-y-6">
+      <GmailConnectionPanel onStatusChange={setGmailIsConnected} />
       {/* 1. Analytics & KPIs Top Card */}
       <div className="bg-slate-900/90 rounded-2xl border border-slate-800 p-5 sm:p-6 shadow-xl space-y-6">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800/80 pb-4">
@@ -2824,18 +2901,18 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
             <div className="flex rounded-lg bg-slate-900 p-0.5 border border-slate-800">
               <button
                 type="button"
-                onClick={() => setLangPreference('pt')}
+                onClick={() => { setLangPreference('both'); setGmailResumeChoice(''); }}
                 className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
-                  langPreference === 'pt'
-                    ? 'bg-blue-600 text-white shadow'
+                  langPreference === 'both'
+                    ? 'bg-purple-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                🇧🇷 Português
+                🌐 Ambos
               </button>
               <button
                 type="button"
-                onClick={() => setLangPreference('en')}
+                onClick={() => { setLangPreference('en'); setGmailResumeChoice(''); }}
                 className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
                   langPreference === 'en'
                     ? 'bg-indigo-600 text-white shadow'
@@ -2846,70 +2923,47 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
               </button>
               <button
                 type="button"
-                onClick={() => setLangPreference('both')}
+                onClick={() => { setLangPreference('pt'); setGmailResumeChoice(''); }}
                 className={`px-3 py-1 rounded-md text-xs font-semibold transition ${
-                  langPreference === 'both'
-                    ? 'bg-purple-600 text-white shadow'
+                  langPreference === 'pt'
+                    ? 'bg-blue-600 text-white shadow'
                     : 'text-slate-400 hover:text-white'
                 }`}
               >
-                🌐 Ambos
+                🇧🇷 Português
               </button>
             </div>
           </div>
 
-          {/* Perfis: abre menu com Expandir/Recolher Empresas */}
+          {langPreference !== 'both' && <label className="flex items-center gap-2 self-start text-[11px] font-semibold text-slate-400">PDF do email:
+            <select aria-label="PDF do currículo para emails enviados pelo Gmail" value={gmailResumeChoice} onChange={(event) => setGmailResumeChoice(event.target.value)} className="max-w-48 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200">
+              <option value="">Padrão das configurações</option>
+              {gmailResumeOptions.filter((resume) => resume.configured && resume.language === langPreference).map((resume) => <option key={resume.slot} value={resume.slot}>{resume.filename}</option>)}
+            </select>
+          </label>}
+
+          {/* Ações para abrir ou fechar toda a lista */}
           {filteredMaterials.length > 0 && (
-            <div className="relative flex items-center gap-1.5 self-start sm:self-auto border-t sm:border-t-0 sm:border-l border-slate-800 pt-2 sm:pt-0 sm:pl-3">
+            <div className="flex flex-wrap items-center gap-1.5 self-start border-t border-slate-800 pt-2 sm:self-auto sm:border-l sm:border-t-0 sm:pt-0 sm:pl-3">
               <button
                 type="button"
-                onClick={() => setProfilesMenuOpen((v) => !v)}
+                onClick={expandAllCards}
                 className="px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-800 transition flex items-center gap-1 cursor-pointer"
-                title="Abrir menu de expandir/recolher"
+                title="Expandir todas as empresas e todos os contatos"
               >
                 <ChevronDown className="w-3.5 h-3.5 text-blue-400" />
-                <span>Expandir Perfis</span>
+                <span>Expandir tudo</span>
               </button>
 
               <button
                 type="button"
-                onClick={() => setProfilesMenuOpen((v) => !v)}
+                onClick={collapseAllCards}
                 className="px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-300 hover:text-white bg-slate-900 hover:bg-slate-800 border border-slate-800 transition flex items-center gap-1 cursor-pointer"
-                title="Abrir menu de expandir/recolher"
+                title="Recolher todas as empresas e todos os contatos"
               >
                 <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-                <span>Recolher Perfis</span>
+                <span>Recolher tudo</span>
               </button>
-
-              {profilesMenuOpen && (
-                <>
-                  <div className="fixed inset-0 z-20" onClick={() => setProfilesMenuOpen(false)} />
-                  <div className="absolute left-0 sm:left-3 top-full mt-1.5 z-30 min-w-[11rem] rounded-lg border border-slate-700 bg-slate-900 shadow-xl p-1 flex flex-col">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        expandAllCards();
-                        setProfilesMenuOpen(false);
-                      }}
-                      className="px-3 py-1.5 rounded-md text-xs font-semibold text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
-                    >
-                      <ChevronDown className="w-3.5 h-3.5 text-blue-400" />
-                      Expandir Empresas
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        collapseAllCards();
-                        setProfilesMenuOpen(false);
-                      }}
-                      className="px-3 py-1.5 rounded-md text-xs font-semibold text-left text-slate-200 hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
-                    >
-                      <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
-                      Recolher Empresas
-                    </button>
-                  </div>
-                </>
-              )}
 
               <button
                 type="button"
@@ -3053,14 +3107,16 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
 
                   <button
                     type="button"
-                    disabled={isBulkOperating}
+                    disabled={isBulkOperating || gmailSendQueue !== null}
                     onClick={handleBulkOpenGmail}
                     className="px-3 py-1.5 rounded-lg text-xs font-bold text-red-200 bg-red-950/70 hover:bg-red-900 border border-red-700/70 disabled:opacity-50 transition flex items-center gap-1.5 shadow-sm cursor-pointer active:scale-95"
-                    title="Abre uma aba do Gmail já preenchida para cada selecionado pendente (no idioma escolhido). Você revisa e envia manualmente."
+                    title="Revisar os selecionados e enviar os emails diretamente pela sua conta Gmail."
                   >
                     <Send className="w-3.5 h-3.5 text-red-400" />
-                    <span>Gmail{langPreference === 'both' ? '' : ` ${langPreference.toUpperCase()}`} ({selectedContactIds.size})</span>
+                    <span>Enviar emails{langPreference === 'both' ? '' : ` ${langPreference.toUpperCase()}`} ({selectedContactIds.size})</span>
                   </button>
+
+                  <button type="button" disabled={isBulkOperating || gmailDrafting || gmailSendQueue !== null} onClick={() => void handleBulkCreateGmailDrafts()} className="px-3 py-1.5 rounded-lg text-xs font-bold text-blue-200 bg-blue-950/70 hover:bg-blue-900 border border-blue-700/70 disabled:opacity-50 transition flex items-center gap-1.5 shadow-sm cursor-pointer active:scale-95" title="Criar rascunhos dos contatos selecionados, com o currículo anexado."><FilePlus2 className="w-3.5 h-3.5" /><span>Criar rascunhos ({selectedContactIds.size})</span></button>
 
                   <div className="h-5 w-[1px] bg-slate-800 mx-1 hidden sm:block" />
 
@@ -3190,21 +3246,28 @@ export const ResultsDashboard: React.FC<ResultsDashboardProps> = ({
                   <span>Acessar CRM (Etapa 4)</span>
                 </button>
               )}
-              {onNavigateToExport && (
-                <button
-                  type="button"
-                  onClick={onNavigateToExport}
-                  className="px-3.5 py-2 rounded-lg text-xs font-bold text-white bg-blue-600 hover:bg-blue-500 shadow-md shadow-blue-500/20 transition flex items-center gap-1.5 cursor-pointer"
-                  title="Ir para a tela de exportação de planilhas e ZIP"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Ir para Exportação (Etapa 5)</span>
-                </button>
-              )}
             </div>
           </div>
         )}
       </div>
+
+      {gmailSendQueue && <GmailSendModal
+        items={gmailSendQueue}
+        onClose={() => setGmailSendQueue(null)}
+        onSend={async (item) => {
+          const response = await fetch('/api/gmail/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(item.payload) });
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error || 'Falha ao enviar pelo Gmail.');
+        }}
+        onResult={(item, status, message) => {
+          const sentAt = status === 'sent' ? new Date().toISOString() : undefined;
+          setGmailSendResults((current) => ({ ...current, [item.key]: { status, message, sentAt } }));
+          if (status === 'sent') {
+            const contact = generatedItems.find(({ contact: candidate }) => candidate.id === item.key)?.contact;
+            if (contact && getStatusOf(contact) === 'pending') setStatusOverrides((current) => ({ ...current, [item.key]: { status: 'contacted', contactedAt: sentAt } }));
+          }
+        }}
+      />}
 
       {/* Non-intrusive Toast Notification (stays on screen without changing page) */}
       {notificationToast && (
